@@ -6,13 +6,14 @@ import cv2
 import numpy as np
 from pathlib import Path
 from PIL import Image
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 
 from .reframe import FaceTracker, StreamerSplitTracker
 from .camera import VirtualCamera
 from .captions import CaptionRenderer, chunk_words, generate_srt, generate_ass
 from .music import select_track_for_clip
 from .mix import mix_audio_track
+from .hardware import get_h264_encoder_params
 
 def render_short_clip(
     video_path: str,
@@ -20,7 +21,8 @@ def render_short_clip(
     clip_idx: int,
     output_dir: Path,
     config: Dict[str, Any],
-    excluded_music_ids: List[str]
+    excluded_music_ids: List[str],
+    cancel_event: Optional[Any] = None
 ) -> Dict[str, Any]:
     """
     Renders one full vertical short with:
@@ -34,24 +36,58 @@ def render_short_clip(
     output_dir.mkdir(parents=True, exist_ok=True)
     clip_id_str = f"short_{clip_idx:02d}"
     out_mp4 = output_dir / f"{clip_id_str}.mp4"
-    temp_dir = Path(config.get("general", {}).get("temp_dir", "/tmp/clipper_work")) / clip_id_str
+    
+    # Safe cross-platform temporary directory
+    temp_dir_base = config.get("general", {}).get("temp_dir")
+    if not temp_dir_base or (os.name == "nt" and temp_dir_base.startswith("/tmp")):
+        import tempfile
+        temp_dir_base = str(Path(tempfile.gettempdir()) / "clipper_work")
+    temp_dir = Path(temp_dir_base) / clip_id_str
     temp_dir.mkdir(parents=True, exist_ok=True)
     
-    t_start = clip_meta["start"]
-    t_end = clip_meta["end"]
-    duration = t_end - t_start
-    words = clip_meta["words"]
+    orig_start = float(clip_meta["start"])
+    t_end = float(clip_meta["end"])
+    
+    # Margin (lead-in context) support:
+    # Allows starting the clip e.g. 15s earlier so viewers see what happened before the moment.
+    # Total duration = (t_end - orig_start) + actual_margin
+    margin_sec = float(clip_meta.get("margin_sec", config.get("clip", {}).get("margin_sec", 0.0)))
+    effective_start = max(0.0, orig_start - margin_sec)
+    actual_margin = orig_start - effective_start
+    
+    t_start = effective_start
+    duration = (t_end - orig_start) + actual_margin
+    
+    # Use words matching the expanded time window if available
+    words = clip_meta.get("words", [])
+    if "all_transcript_words" in clip_meta:
+        words = [w for w in clip_meta["all_transcript_words"] if w["end"] >= t_start and w["start"] <= t_end]
+    
     layout_mode = config.get("clip", {}).get("layout", "podcast_vertical")
     
-    print(f"\n[{clip_id_str.upper()}] Rendering '{clip_meta['suggested_title']}' ({duration:.2f}s, {t_start:.1f}s -> {t_end:.1f}s, layout: {layout_mode})...")
+    from . import strip_emojis
+    safe_title = strip_emojis(clip_meta.get('suggested_title', ''))
+    try:
+        sys.stdout.write(f"\n[{clip_id_str.upper()}] Rendering '{safe_title}' ({duration:.2f}s, {t_start:.1f}s -> {t_end:.1f}s, layout: {layout_mode})...\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
     
     # 1. Select mood-matched music track
-    library_dir = config.get("music", {}).get("library_dir", "music_library")
-    matched_music = select_track_for_clip(clip_meta, library_dir=library_dir, excluded_ids=excluded_music_ids)
-    music_file = matched_music["abs_file_path"] if matched_music else None
-    if matched_music:
-        excluded_music_ids.append(matched_music["id"])
-        print(f"[{clip_id_str.upper()}] Mood-matched music: '{matched_music['title']}' by {matched_music['artist']}")
+    # Check if music is disabled by configuration or if user selected 'none'
+    custom_track = clip_meta.get("custom_track_id")
+    music_enabled = config.get("music", {}).get("enabled", True)
+    if custom_track == "none" or not music_enabled:
+        matched_music = None
+        music_file = None
+        print(f"[{clip_id_str.upper()}] Background OST disabled ('none' or disabled in config).")
+    else:
+        library_dir = config.get("music", {}).get("library_dir", "music_library")
+        matched_music = select_track_for_clip(clip_meta, library_dir=library_dir, excluded_ids=excluded_music_ids)
+        music_file = matched_music["abs_file_path"] if matched_music else None
+        if matched_music:
+            excluded_music_ids.append(matched_music["id"])
+            print(f"[{clip_id_str.upper()}] Mood-matched music: '{matched_music['title']}' by {matched_music['artist']}")
         
     # 2. Setup video input
     cap = cv2.VideoCapture(video_path)
@@ -63,36 +99,89 @@ def render_short_clip(
     end_frame = int(t_end * src_fps)
     num_frames = end_frame - start_frame
     
-    target_w, target_h = config.get("clip", {}).get("resolution", [1080, 1920])
+    # Target aspect ratio & resolution handling
+    # Supported ratios: 16:9, 1:1, 4:5, 2:3, 9:16
+    aspect_ratio_map = {
+        "16:9": (1920, 1080),
+        "1:1": (1080, 1080),
+        "4:5": (1080, 1350),
+        "2:3": (1080, 1620),
+        "9:16": (1080, 1920)
+    }
+    selected_ar = config.get("clip", {}).get("aspect_ratio", "4:5")
+    if selected_ar in aspect_ratio_map:
+        target_w, target_h = aspect_ratio_map[selected_ar]
+    else:
+        target_w, target_h = config.get("clip", {}).get("resolution", [1080, 1350])
+        
     target_fps = config.get("clip", {}).get("fps", 30)
-    crop_w = int(src_h * 9 / 16) # 405
-    crop_h = src_h # 720
+    
+    # Calculate source crop dimensions based on target aspect ratio
+    calc_crop_w = int(src_h * (target_w / float(target_h)))
+    if calc_crop_w > src_w:
+        crop_w = src_w
+        crop_h = int(src_w * (target_h / float(target_w)))
+    else:
+        crop_w = calc_crop_w
+        crop_h = src_h
     
     # 3. Framing & Tracking setup
     split_tracker = None
     streamer_cam_box = None
     cx_trajectory = []
     
+    # Face tracking tuning knobs
+    cam_alpha = float(config.get("camera", {}).get("smoothing_alpha", 0.08))
+    deadband_px = int(config.get("camera", {}).get("deadband_px", 16))
+    
+    streamer_mode = config.get("clip", {}).get("streamer_mode", "auto")
+    cam_placement = config.get("clip", {}).get("cam_placement", "top")
+    manual_cam_box = config.get("clip", {}).get("manual_cam_box", None)
+    manual_game_box = config.get("clip", {}).get("manual_game_box", None)
+    
     if layout_mode == "streamer_split":
-        print(f"[{clip_id_str.upper()}] Initializing Streamer Split layout (Top Facecam + Bottom Gameplay)...")
-        split_tracker = StreamerSplitTracker(src_w, src_h)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-        sample_boxes = []
-        for _ in range(min(20, max(1, num_frames))):
-            r, f = cap.read()
-            if r:
-                sample_boxes.append(split_tracker.detect_facecam_box(f))
-        streamer_cam_box = sample_boxes[len(sample_boxes) // 2] if sample_boxes else (0, 0, int(src_w * 0.35), int(src_w * 0.35 * 760 / 1080))
+        print(f"[{clip_id_str.upper()}] Initializing Streamer Layout (placement: {cam_placement}, mode: {streamer_mode}, target: {target_w}x{target_h})...")
+        split_tracker = StreamerSplitTracker(
+            src_w, src_h,
+            cam_placement=cam_placement,
+            mode=streamer_mode,
+            manual_cam_box=tuple(manual_cam_box) if manual_cam_box and len(manual_cam_box) == 4 else None,
+            manual_game_box=tuple(manual_game_box) if manual_game_box and len(manual_game_box) == 4 else None,
+            alpha=cam_alpha
+        )
+        if streamer_mode == "manual" and manual_cam_box:
+            streamer_cam_box = tuple(manual_cam_box)
+        else:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+            sample_boxes = []
+            for _ in range(min(25, max(1, num_frames))):
+                r, f = cap.read()
+                if r:
+                    sample_boxes.append(split_tracker.detect_facecam_box(f))
+            streamer_cam_box = sample_boxes[len(sample_boxes) // 2] if sample_boxes else (0, 0, int(src_w * 0.32), int(src_w * 0.32 * 0.65))
     elif layout_mode == "podcast_vertical":
-        tracker = FaceTracker(src_w, src_h, alpha=config.get("camera", {}).get("smoothing_alpha", 0.08))
-        print(f"[{clip_id_str.upper()}] Computing face tracking across {num_frames} frames...")
+        tracker = FaceTracker(
+            src_w, src_h,
+            target_w=target_w, target_h=target_h,
+            alpha=cam_alpha, deadband_px=deadband_px, step=4
+        )
+        print(f"[{clip_id_str.upper()}] Computing face tracking across {num_frames} frames (target {target_w}x{target_h}, alpha={cam_alpha}, deadband={deadband_px}px)...")
         cx_trajectory = tracker.compute_trajectory(cap, start_frame, num_frames)
     
-    # 4. Prepare kinetic captions
+    # 4. Prepare kinetic captions (Robust cross-platform font resolution)
     font_file = config.get("captions", {}).get("font_file", "Montserrat-ExtraBold.ttf")
-    font_path = Path("fonts") / font_file
+    base_fonts_dir = Path(__file__).resolve().parent.parent.parent / "fonts"
+    font_path = base_fonts_dir / font_file
     if not font_path.exists():
-        font_path = Path("/System/Library/Fonts/Supplemental/Arial Black.ttf")
+        font_path = Path("fonts") / font_file
+    if not font_path.exists():
+        system_fonts = [
+            Path("/System/Library/Fonts/Supplemental/Arial Black.ttf"),
+            Path("/Library/Fonts/Arial Black.ttf"),
+            Path("C:/Windows/Fonts/ariblk.ttf"),
+            Path("C:/Windows/Fonts/arial.ttf"),
+        ]
+        font_path = next((sf for sf in system_fonts if sf.exists()), font_path)
         
     caption_cfg = dict(config.get("captions", {}))
     if layout_mode == "streamer_split":
@@ -104,8 +193,12 @@ def render_short_clip(
     # 5. Virtual camera & effects
     camera = VirtualCamera(config)
     
-    # 6. Pipe frames directly to ffmpeg (H.264 30fps)
+    # 6. Pipe frames directly to ffmpeg with user-selectable hardware encoder (NVENC / VideoToolbox / libx264)
     temp_raw_video = temp_dir / "raw_video.mp4"
+    encoder_hw = config.get("performance", {}).get("render_hardware", "auto")
+    enc_params = get_h264_encoder_params(encoder_hw)
+    print(f"[{clip_id_str.upper()}] Video encoder: {' '.join(enc_params[:2])} (mode: {encoder_hw})")
+
     cmd_ffmpeg = [
         "ffmpeg", "-y",
         "-f", "rawvideo",
@@ -115,18 +208,24 @@ def render_short_clip(
         "-r", str(src_fps),
         "-i", "-",
         "-vf", f"fps={target_fps}",
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "18",
-        "-pix_fmt", "yuv420p",
-        str(temp_raw_video)
-    ]
+    ] + enc_params + [str(temp_raw_video)]
+    
     pipe = subprocess.Popen(cmd_ffmpeg, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
     
     cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
     keywords_upper = set(k.upper() for k in clip_meta.get("keywords_to_emphasize", []))
     
     for f_idx in range(num_frames):
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                pipe.stdin.close()
+            except Exception:
+                pass
+            pipe.terminate()
+            pipe.wait()
+            cap.release()
+            raise InterruptedError("Clip rendering cancelled by user.")
+
         ret, frame = cap.read()
         if not ret:
             break
@@ -147,7 +246,7 @@ def render_short_clip(
         if layout_mode == "streamer_split" and split_tracker:
             resized = split_tracker.composite_streamer_frame(frame, streamer_cam_box, target_w, target_h)
         elif layout_mode == "landscape":
-            resized = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+            resized = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
         else:
             cur_crop_w = int(crop_w / zoom)
             cur_crop_h = int(crop_h / zoom)
@@ -166,22 +265,30 @@ def render_short_clip(
             y2 = y1 + cur_crop_h
             
             cropped = frame[y1:y2, x1:x2]
-            resized = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+            resized = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
         
         # Apply camera visual effects (flash, progress bar)
         effect_frame = camera.apply_effects(resized, f_idx, num_frames)
         
-        # Overlay kinetic captions
-        pil_frame = Image.fromarray(cv2.cvtColor(effect_frame, cv2.COLOR_BGR2RGB))
+        # Overlay kinetic captions using fast direct ROI alpha blend (avoids full 6MB RGB-BGR conversions)
         overlay = caption_renderer.render(target_w, target_h, cur_t_abs, phrases)
-        pil_frame.paste(overlay, (0, 0), overlay)
+        bbox = overlay.getbbox()
+        if bbox:
+            bx1, by1, bx2, by2 = bbox
+            cropped_ov = overlay.crop(bbox)
+            ov_np = np.asarray(cropped_ov)
+            alpha = ov_np[:, :, 3:4].astype(np.float32) / 255.0
+            fg_bgr = ov_np[:, :, 2::-1].astype(np.float32)
+            roi = effect_frame[by1:by2, bx1:bx2].astype(np.float32)
+            effect_frame[by1:by2, bx1:bx2] = (fg_bgr * alpha + roi * (1.0 - alpha)).astype(np.uint8)
         
-        out_bgr = cv2.cvtColor(np.array(pil_frame), cv2.COLOR_RGB2BGR)
-        pipe.stdin.write(out_bgr.tobytes())
+        pipe.stdin.write(effect_frame.tobytes())
         
     pipe.stdin.close()
     pipe.wait()
     cap.release()
+    import gc
+    gc.collect()
     
     # 7. Extract raw voice segment
     temp_voice = temp_dir / "voice.wav"
@@ -243,7 +350,7 @@ def render_short_clip(
         f.write(credits_content)
         
     theme_tag = clip_meta.get("mood", {}).get("theme", "interview").replace(" ", "").replace("&", "")
-    desc_content = f"""{clip_meta['suggested_title']} 🎙️🔥
+    desc_content = f"""{safe_title}
 
 {clip_meta['text'][:180]}...
 
@@ -261,6 +368,8 @@ Music:
         "title": clip_meta["suggested_title"],
         "source_start": t_start,
         "source_end": t_end,
+        "original_moment_start": orig_start,
+        "lead_in_margin": actual_margin,
         "duration": duration,
         "resolution": [target_w, target_h],
         "fps": target_fps,

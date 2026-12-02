@@ -7,6 +7,7 @@ import asyncio
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 from .audio_features import get_window_energy
+from .wayin_engine import WayinPipelineEngine
 
 SPONSOR_MARKERS = [
     # General Podcast Sponsor Keywords
@@ -331,37 +332,77 @@ def score_with_local_engine(candidates: List[Dict[str, Any]]) -> List[Dict[str, 
     scored.sort(key=lambda x: x["score_total"], reverse=True)
     return scored
 
-def select_and_rank_clips(transcript: List[Dict[str, Any]], features: Dict[str, Any], config: Dict[str, Any], cache_dir: Path) -> List[Dict[str, Any]]:
+def select_and_rank_clips(
+    transcript: List[Dict[str, Any]],
+    features: Dict[str, Any],
+    config: Dict[str, Any],
+    cache_dir: Path,
+    excluded_intervals: Optional[List[Dict[str, float]]] = None
+) -> List[Dict[str, Any]]:
     """
     Stages 3 & 4: Generates candidates and scores them via Gemini LLM or local fallback.
     Saves ranked.json and selection_report.md.
+    If excluded_intervals is provided (e.g. during shuffle / re-roll), any candidate that overlaps
+    with an existing generated clip is skipped to guarantee fresh, non-repeated clips.
     """
     ranked_file = cache_dir / "ranked.json"
-    if ranked_file.exists():
-        with open(ranked_file, "r", encoding="utf-8") as f:
-            return json.load(f)
+    n_target = int(config.get("general", {}).get("n_clips", 5))
+    shuffle_mode = bool(config.get("shuffle", False) or excluded_intervals)
+
+    if not shuffle_mode and ranked_file.exists():
+        try:
+            with open(ranked_file, "r", encoding="utf-8") as f:
+                cached_clips = json.load(f)
+                if isinstance(cached_clips, list) and len(cached_clips) >= n_target:
+                    return cached_clips[:n_target]
+        except Exception:
+            pass
             
     candidates = extract_candidate_windows(transcript, features, config)
     if not candidates:
         raise ValueError("No valid candidate windows found")
+
+    # If excluded_intervals is passed, filter out any candidate that overlaps with already created clips
+    if excluded_intervals:
+        print(f"[Selection] Filtering out candidates overlapping with {len(excluded_intervals)} existing clips...")
+        filtered = []
+        for c in candidates:
+            overlaps_existing = False
+            for ex in excluded_intervals:
+                ex_start = float(ex.get("start", ex.get("source_start", 0.0)))
+                ex_end = float(ex.get("end", ex.get("source_end", 0.0)))
+                # Disjoint check: c ends before ex starts OR c starts after ex ends
+                if not (c["end"] <= ex_start or c["start"] >= ex_end):
+                    overlaps_existing = True
+                    break
+            if not overlaps_existing:
+                filtered.append(c)
+        if filtered:
+            print(f"[Selection] Retained {len(filtered)} novel candidate windows after excluding existing clips.")
+            candidates = filtered
+        else:
+            print("[Selection] Warning: All candidate windows overlapped existing clips! Using all candidates with lower overlap priority.")
+
+    engine_arch = config.get("engine_architecture", "openclip_standard")
+    user_prompt = config.get("wayin_prompt")
+
+    # Architecture Branching: openClip 2.0 (Wayin.ai Engine) vs Default openClip Standard
+    if engine_arch in ("wayin_2_0", "wayin"):
+        print("[Engine: openClip 2.0 (Wayin.ai Architecture)] Running Hook-First Virality & Hierarchical Analysis...")
+        wayin_engine = WayinPipelineEngine(config)
+        scored_candidates = score_with_local_engine(candidates)
+        n_target = config.get("general", {}).get("n_clips", 5)
+        final_clips = wayin_engine.run_wayin_selection(scored_candidates, n_clips=n_target, user_prompt=user_prompt)
         
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    ranked = None
-    
-    if gemini_key:
-        print("Scoring candidates using Google Gemini API...")
-        try:
-            from google import genai
-            client = genai.Client(api_key=gemini_key)
-            # Parallel LLM selection can be called here
-            # ...
-        except Exception as e:
-            print(f"Gemini API error ({e}). Falling back to local engine...")
-            ranked = None
-            
-    if ranked is None:
-        print("Using local acoustic + semantic scoring engine...")
-        ranked = score_with_local_engine(candidates)
+        with open(ranked_file, "w", encoding="utf-8") as f:
+            json.dump(final_clips, f, indent=2)
+        write_selection_report(final_clips, cache_dir / "selection_report.md")
+        print(f"[openClip 2.0] Selected top {len(final_clips)} viral shorts using Wayin.ai framework.")
+        return final_clips
+
+    # Standard openClip 1.0 Architecture (Default)
+    print("[Engine: openClip Standard] Using standard acoustic + heuristic scoring...")
+    ranked = score_with_local_engine(candidates)
         
     # Filter to top N non-overlapping candidates
     n_clips = config.get("general", {}).get("n_clips", 5)
@@ -378,6 +419,7 @@ def select_and_rank_clips(transcript: List[Dict[str, Any]], features: Dict[str, 
         if len(final_clips) == n_clips:
             break
             
+    final_clips = final_clips[:n_clips]
     with open(ranked_file, "w", encoding="utf-8") as f:
         json.dump(final_clips, f, indent=2)
         

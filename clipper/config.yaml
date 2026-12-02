@@ -17,16 +17,20 @@ clip:
   max_duration: 120.0
   resolution:
   - 1080
-  - 1920
+  - 1350
   fps: 30
+  aspect_ratio: '4:5'
+  cam_placement: top
+  streamer_mode: auto
+  manual_cam_box: null
 captions:
   style: bold-pop
   font_dir: fonts
-  font_file: Inter-Bold.ttf
+  font_file: Montserrat-ExtraBold.ttf
   font_size: 60
   max_safe_width: 920
-  primary_color: '#ffffff'
-  active_color: '#38bdf8'
+  primary_color: '#FFFFFF'
+  active_color: '#c4213a'
   stroke_color: '#000000'
   stroke_width: 4
   vertical_position_ratio: 0.7
@@ -34,13 +38,14 @@ captions:
   karaoke_pop_scale: 1.1
   show_title_card: true
   title_card_duration: 2.2
-  emphasis_color: '#38bdf8'
-  rotation_angle: 0.0
-  bg_mode: phrase
-  bg_color: '#000000'
-  bg_radius: 16
+  emphasis_color: '#0ac74f'
+  rotation_angle: -7.0
+  bg_mode: word
+  bg_color: rgba(0,0,0,0.65)
+  bg_radius: 14
   fade_duration: 0.12
   auto_detect_emphasis: true
+  random_flip: true
 camera:
   detector: mediapipe
   smoothing_alpha: 0.08
@@ -74,3 +79,8 @@ audio:
   voice_denoise: true
   target_lufs: -14.0
   max_true_peak: -1.0
+performance:
+  whisper_hardware: auto
+  render_hardware: auto
+  cpu_threads: 4
+  render_workers: 2

@@ -4,6 +4,53 @@ from pathlib import Path
 from typing import Dict, List, Any, Tuple
 from PIL import Image, ImageDraw, ImageFont
 
+# Initialize better-profanity censor
+try:
+    from better_profanity import profanity
+    profanity.load_censor_words()
+except Exception:
+    profanity = None
+
+def censor_word_partial(raw_word: str) -> str:
+    # First strip any unmappable non-BMP emoji characters from word
+    if raw_word:
+        raw_word = "".join(c for c in str(raw_word) if ord(c) < 0x10000)
+    """
+    Censors vulgar words by retaining first and last letter and replacing middle characters with asterisks:
+    e.g., 'fuck' -> 'f**k', 'bitch' -> 'b***h', 'ass' -> 'a*s', 'motherfucker' -> 'm**********r'
+    Preserves leading and trailing punctuation marks.
+    """
+    if not raw_word or not profanity:
+        return raw_word
+        
+    # Extract leading & trailing punctuation
+    prefix = ""
+    for c in raw_word:
+        if not c.isalnum():
+            prefix += c
+        else:
+            break
+            
+    suffix = ""
+    for c in reversed(raw_word):
+        if not c.isalnum():
+            suffix = c + suffix
+        else:
+            break
+            
+    core = raw_word[len(prefix):len(raw_word) - len(suffix)] if len(suffix) > 0 else raw_word[len(prefix):]
+    if not core:
+        return raw_word
+        
+    if profanity.contains_profanity(core.lower()):
+        if len(core) <= 2:
+            censored_core = core[0] + "*"
+        else:
+            censored_core = core[0] + ("*" * (len(core) - 2)) + core[-1]
+        return prefix + censored_core + suffix
+        
+    return raw_word
+
 def format_timestamp_srt(seconds: float) -> str:
     hrs = int(seconds // 3600)
     mins = int((seconds % 3600) // 60)
@@ -64,8 +111,11 @@ def chunk_words(words: List[Dict[str, Any]], max_words: int = 3, max_gap: float 
         else:
             clean_word = raw_word
             
+        # Apply partial asterisk profanity censoring (e.g. fuck -> f**k)
+        censored_clean_word = censor_word_partial(clean_word)
+
         w_item = dict(w)
-        w_item["word"] = clean_word
+        w_item["word"] = censored_clean_word
         if is_tagged_emphasis:
             w_item["is_emphasis"] = True
             
@@ -201,6 +251,12 @@ class CaptionRenderer:
         stroke_col = hex_to_rgba(self.style.get("stroke_color", "#000000"), int(255 * alpha_mult))
         stroke_w = int(self.style.get("stroke_width", 7))
         rotation_angle = float(self.style.get("rotation_angle", 0.0))
+        random_flip = bool(self.style.get("random_flip", False))
+        if random_flip and abs(rotation_angle) > 0.05:
+            # Alternates or pseudorandomly flips angle sign per phrase based on start time / index
+            phrase_seed = int(active_phrase["start"] * 100)
+            if (phrase_seed % 2) == 1:
+                rotation_angle = -rotation_angle
         
         bg_mode = self.style.get("bg_mode", "none")
         if self.style.get("box_enabled", False) and bg_mode == "none":
