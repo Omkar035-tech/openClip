@@ -156,9 +156,40 @@ export default function App() {
     }
   }
 
+  const pollIntervalRef = React.useRef(null)
+
+  const stopPolling = () => {
+    if (pollIntervalRef.current) {
+      clearInterval(pollIntervalRef.current)
+      pollIntervalRef.current = null
+    }
+  }
+
+  const syncPipelineStatus = async () => {
+    try {
+      const res = await fetch('/api/status')
+      const status = await res.json()
+      if (status && status.status) {
+        setGenerationState({
+          status: status.status,
+          stage: status.stage || 'Ready for input',
+          progress: status.progress || 0,
+          logs: status.logs || []
+        })
+        if (status.status === 'processing') {
+          pollStatus()
+        }
+      }
+    } catch (e) {
+      console.error("Failed to sync pipeline status:", e)
+    }
+  }
+
   React.useEffect(() => {
     loadGallery()
     loadInitialConfigAndVideo()
+    syncPipelineStatus()
+    return () => stopPolling()
   }, [])
 
   // Start Generation Dispatcher
@@ -230,9 +261,23 @@ export default function App() {
     }
   }
 
+  // Stop Generation Dispatcher
+  const stopClipping = async () => {
+    try {
+      setGenerationState(prev => ({
+        ...prev,
+        stage: 'Stopping clipping process...'
+      }))
+      await fetch('/api/stop', { method: 'POST' })
+    } catch (err) {
+      console.error("Failed to stop generation:", err)
+    }
+  }
+
   // Status Poller
   const pollStatus = () => {
-    const interval = setInterval(async () => {
+    stopPolling()
+    pollIntervalRef.current = setInterval(async () => {
       try {
         const res = await fetch('/api/status')
         const status = await res.json()
@@ -244,8 +289,8 @@ export default function App() {
           logs: status.logs || []
         })
 
-        if (status.status === 'completed' || status.status === 'error') {
-          clearInterval(interval)
+        if (status.status === 'completed' || status.status === 'error' || status.status === 'cancelled') {
+          stopPolling()
           if (status.status === 'completed') {
             loadGallery()
           }
@@ -349,6 +394,7 @@ export default function App() {
             fxZoom={fxZoom}
             setFxZoom={setFxZoom}
             onTriggerClipping={triggerClipping}
+            onStopClipping={stopClipping}
             generationState={generationState}
             onOpenCaptionPlayground={() => setIsCaptionPlaygroundOpen(true)}
             onOpenOstModal={() => alert("Background OST selection ready.")}

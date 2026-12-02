@@ -17,7 +17,8 @@ import {
   RotateCcw,
   Sliders,
   Crop,
-  Zap
+  Zap,
+  Square
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -86,6 +87,7 @@ export function ShortsStudio({
   fxZoom,
   setFxZoom,
   onTriggerClipping,
+  onStopClipping,
   generationState,
   onOpenCaptionPlayground,
   onOpenOstModal,
@@ -1401,6 +1403,17 @@ export function ShortsStudio({
               <Shuffle className="w-3.5 h-3.5 text-[var(--color-accent)]" />
               <span>Shuffle &amp; Generate New Clips</span>
             </Button>
+
+            {generationState.status === 'processing' && (
+              <Button
+                onClick={onStopClipping}
+                variant="destructive"
+                className="w-full h-10 rounded-2xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-lg shadow-red-500/20"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                <span>Stop Clipping Process</span>
+              </Button>
+            )}
           </div>
 
           {/* Generation Progress Card */}

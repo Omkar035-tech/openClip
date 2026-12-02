@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 from pathlib import Path
 from PIL import Image
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 
 from .reframe import FaceTracker, StreamerSplitTracker
 from .camera import VirtualCamera
@@ -21,7 +21,8 @@ def render_short_clip(
     clip_idx: int,
     output_dir: Path,
     config: Dict[str, Any],
-    excluded_music_ids: List[str]
+    excluded_music_ids: List[str],
+    cancel_event: Optional[Any] = None
 ) -> Dict[str, Any]:
     """
     Renders one full vertical short with:
@@ -215,6 +216,16 @@ def render_short_clip(
     keywords_upper = set(k.upper() for k in clip_meta.get("keywords_to_emphasize", []))
     
     for f_idx in range(num_frames):
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                pipe.stdin.close()
+            except Exception:
+                pass
+            pipe.terminate()
+            pipe.wait()
+            cap.release()
+            raise InterruptedError("Clip rendering cancelled by user.")
+
         ret, frame = cap.read()
         if not ret:
             break

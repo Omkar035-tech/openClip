@@ -60,7 +60,7 @@ app.add_middleware(
 
 # Global Studio State
 studio_state = {
-    "status": "idle", # idle, processing, completed, error
+    "status": "idle", # idle, processing, completed, error, cancelled
     "stage": "Ready for input",
     "progress": 0,
     "current_clip": "",
@@ -69,6 +69,11 @@ studio_state = {
     "completed_clips": [],
     "error_message": None
 }
+pipeline_cancel_event = threading.Event()
+
+def _check_cancelled():
+    if pipeline_cancel_event.is_set():
+        raise InterruptedError("Clipping process stopped by user.")
 
 def log_event(message: str):
     timestamp = time.strftime("%H:%M:%S")
@@ -250,6 +255,7 @@ async def save_captions_style(payload: Dict[str, Any]):
 
 def run_pipeline_thread(payload: Dict[str, Any]):
     try:
+        pipeline_cancel_event.clear()
         studio_state["status"] = "processing"
         studio_state["error_message"] = None
         studio_state["progress"] = 5
@@ -385,6 +391,7 @@ def run_pipeline_thread(payload: Dict[str, Any]):
         v_hash = compute_file_hash(str(v_path))
         cache_dir = cache_mgr.get_cache_dir(v_hash)
         log_event(f"Video Hash: {v_hash[:16]} (Cache: {cache_dir.name})")
+        _check_cancelled()
         
         # 2. Transcription (15% - 30%)
         studio_state["stage"] = "Transcribing with GPU speech recognition"
@@ -392,6 +399,7 @@ def run_pipeline_thread(payload: Dict[str, Any]):
         log_event("Transcribing speech with word-level timestamps...")
         transcript = transcribe_video(str(v_path), cache_dir, config)
         log_event(f"Transcription ready ({len(transcript)} segments).")
+        _check_cancelled()
         
         # 3. Audio Energy & Features (30% - 40%)
         studio_state["stage"] = "Analyzing acoustic signals & emotional energy"
@@ -399,6 +407,7 @@ def run_pipeline_thread(payload: Dict[str, Any]):
         log_event("Analyzing RMS volume, speech tempo, and pitch variance...")
         wav_path = cache_dir / "audio_16k.wav"
         features = compute_audio_features(str(wav_path), transcript, cache_dir)
+        _check_cancelled()
         
         # Check if shuffle/new clips requested or previous clips exist
         is_shuffle = bool(payload.get("shuffle", False))
@@ -479,6 +488,7 @@ def run_pipeline_thread(payload: Dict[str, Any]):
             for i, c in enumerate(ranked_clips)
         ]
         log_event(f"Identified top {len(ranked_clips)} viral moments.")
+        _check_cancelled()
         
         # 5. Video Rendering & Compositing (50% - 95%)
         excluded_music = []
@@ -508,14 +518,16 @@ def run_pipeline_thread(payload: Dict[str, Any]):
         completed_count = 0
         
         def render_worker(job):
+            _check_cancelled()
             idx, c_meta = job
             log_event(f"[Worker] Launching render for Short #{idx}: '{c_meta['suggested_title']}' ({c_meta['duration']}s)...")
-            manifest = render_short_clip(str(v_path), c_meta, idx, out_dir, config, excluded_music)
+            manifest = render_short_clip(str(v_path), c_meta, idx, out_dir, config, excluded_music, cancel_event=pipeline_cancel_event)
             return idx, c_meta, manifest
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=render_workers) as executor:
             future_to_job = {executor.submit(render_worker, job): job for job in render_jobs}
             for future in concurrent.futures.as_completed(future_to_job):
+                _check_cancelled()
                 idx, c_meta, manifest = future.result()
                 completed_count += 1
                 
@@ -545,6 +557,12 @@ def run_pipeline_thread(payload: Dict[str, Any]):
         studio_state["status"] = "completed"
         log_event(f"Production finished! All {len(ranked_clips)} shorts are ready for preview.")
         
+    except InterruptedError:
+        studio_state["status"] = "cancelled"
+        studio_state["error_message"] = None
+        studio_state["stage"] = "Stopped by user"
+        log_event("Clipping process stopped by user.")
+
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -558,6 +576,7 @@ async def start_generation(payload: Dict[str, Any], background_tasks: Background
     if studio_state["status"] == "processing":
         raise HTTPException(status_code=400, detail="A clipping generation task is already in progress.")
         
+    pipeline_cancel_event.clear()
     studio_state["status"] = "processing"
     studio_state["logs"] = []
     studio_state["candidates"] = []
@@ -568,6 +587,15 @@ async def start_generation(payload: Dict[str, Any], background_tasks: Background
     thread.start()
     
     return {"success": True, "message": "Generation started"}
+
+@app.post("/api/stop")
+async def stop_generation():
+    if studio_state["status"] != "processing":
+        return {"success": False, "message": "No clipping process is currently running."}
+    pipeline_cancel_event.set()
+    studio_state["stage"] = "Stopping clipping process..."
+    log_event("Stop requested by user. Terminating active tasks...")
+    return {"success": True, "message": "Stop signal sent"}
 
 @app.api_route("/api/videos/{video_name}/{filename}", methods=["GET", "HEAD"])
 async def stream_output_video(video_name: str, filename: str):
