@@ -3,12 +3,17 @@ import hashlib
 import json
 from pathlib import Path
 
-def compute_file_hash(filepath: str, block_size: int = 65536) -> str:
-    """Computes SHA-256 hash of a file for cache keys."""
+def compute_file_hash(filepath: str, chunk_size: int = 1048576) -> str:
+    """Computes fast SHA-256 fingerprint from file size, mtime, and first/last 1 MB."""
+    st = os.stat(filepath)
+    size = st.st_size
     sha256 = hashlib.sha256()
+    sha256.update(f"{size}:{st.st_mtime_ns}".encode("utf-8"))
     with open(filepath, "rb") as f:
-        while block := f.read(block_size):
-            sha256.update(block)
+        sha256.update(f.read(chunk_size))
+        if size > chunk_size:
+            f.seek(max(chunk_size, size - chunk_size))
+            sha256.update(f.read(chunk_size))
     return sha256.hexdigest()
 
 class CacheManager:

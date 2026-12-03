@@ -3,6 +3,8 @@ import numpy as np
 from pathlib import Path
 from typing import List, Tuple, Optional, Dict, Any
 
+_DARKEN_LUT = (np.arange(256, dtype=np.float32) * 0.55).astype(np.uint8)
+
 class FaceTracker:
     """
     Computes smooth, cinematic horizontal crop center cx for any target aspect ratio
@@ -38,7 +40,33 @@ class FaceTracker:
         self.deadband = max(8, deadband_px)
         self.step = max(1, step)
         
-        # Locate cascade XML
+        self.last_hit_count = 0
+        self.last_sample_count = 0
+        self.detector_name = "haar"
+        self.yunet = None
+        self._yunet_input_size = None
+
+        # Try YuNet ONNX first; fall back to Haar cascade if loading fails
+        yunet_candidates = [
+            Path("assets/face_detection_yunet_2023mar.onnx"),
+            Path(__file__).resolve().parent.parent.parent / "assets" / "face_detection_yunet_2023mar.onnx",
+        ]
+        yunet_path = next((p for p in yunet_candidates if p.exists()), None)
+        if yunet_path is not None and hasattr(cv2, "FaceDetectorYN"):
+            try:
+                init_w = min(self.src_w, 640)
+                init_h = max(1, int(self.src_h * (init_w / float(self.src_w))))
+                self.yunet = cv2.FaceDetectorYN.create(
+                    str(yunet_path), "", (init_w, init_h),
+                    score_threshold=0.5, nms_threshold=0.3, top_k=5000
+                )
+                self._yunet_input_size = (init_w, init_h)
+                self.detector_name = "yunet"
+            except Exception as e:
+                print(f"[FaceTracker] YuNet load failed ({e}), falling back to Haar cascade.")
+                self.yunet = None
+
+        # Locate Haar cascade XML as fallback
         cascade_path = Path("assets/haarcascade_frontalface_default.xml")
         if not cascade_path.exists():
             cascade_path = Path(__file__).resolve().parent.parent.parent / "assets" / "haarcascade_frontalface_default.xml"
@@ -47,18 +75,37 @@ class FaceTracker:
             
         self.haar_cascade = cv2.CascadeClassifier(str(cascade_path))
 
-    def detect_face_center(self, frame_bgr: np.ndarray, detect_w: int = 960) -> Optional[Tuple[float, float, float]]:
+    def detect_face_center(self, frame_bgr: np.ndarray, detect_w: int = 640) -> Optional[Tuple[float, float, float]]:
         """
-        Detects primary speaker face center and size on downscaled frame.
+        Detects primary speaker face center and size on downscaled frame using YuNet (or Haar fallback).
         Returns: (center_x, center_y, face_width) in original coordinate space, or None.
         """
-        if self.haar_cascade.empty() or frame_bgr is None:
+        if frame_bgr is None:
             return None
         
         detect_w = min(self.src_w, detect_w)
         scale = detect_w / float(self.src_w)
-        detect_h = int(self.src_h * scale)
+        detect_h = max(1, int(self.src_h * scale))
         small = cv2.resize(frame_bgr, (detect_w, detect_h), interpolation=cv2.INTER_LINEAR)
+
+        if self.yunet is not None:
+            if self._yunet_input_size != (detect_w, detect_h):
+                self.yunet.setInputSize((detect_w, detect_h))
+                self._yunet_input_size = (detect_w, detect_h)
+            _, faces = self.yunet.detect(small)
+            if faces is None or len(faces) == 0:
+                return None
+            # Pick highest-score / largest face
+            best = max(faces, key=lambda f: float(f[2]) * float(f[3]) * float(f[14]))
+            bx, by, bw, bh = float(best[0]), float(best[1]), float(best[2]), float(best[3])
+            orig_cx = float((bx + bw / 2.0) / scale)
+            orig_cy = float((by + bh / 2.0) / scale)
+            orig_w = float(bw / scale)
+            return (orig_cx, orig_cy, orig_w)
+
+        if self.haar_cascade.empty():
+            return None
+
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         gray = cv2.equalizeHist(gray)
         
@@ -133,10 +180,13 @@ class FaceTracker:
                 for _ in range(min(step - 1, num_frames - f - 1)):
                     cap.grab()
                     
+        self.last_hit_count = sum(1 for c in raw_centers if c is not None)
+        self.last_sample_count = len(raw_centers)
+
         if not raw_centers:
             return [default_cx] * num_frames
 
-        # 1. Fill gaps with temporal stickiness
+        # 1. Fill gaps with temporal stickiness (hold last good position on misses)
         cx_filled: List[float] = []
         last_known = default_cx
         for c in raw_centers:
@@ -204,6 +254,30 @@ class StreamerSplitTracker:
         self.manual_cam_box = manual_cam_box
         self.manual_game_box = manual_game_box
         self.alpha = alpha
+        self.last_hit = False
+        self.last_cam_box: Optional[Tuple[int, int, int, int]] = None
+        self.detector_name = "haar"
+        self.yunet = None
+        self._yunet_input_size = None
+
+        yunet_candidates = [
+            Path("assets/face_detection_yunet_2023mar.onnx"),
+            Path(__file__).resolve().parent.parent.parent / "assets" / "face_detection_yunet_2023mar.onnx",
+        ]
+        yunet_path = next((p for p in yunet_candidates if p.exists()), None)
+        if yunet_path is not None and hasattr(cv2, "FaceDetectorYN"):
+            try:
+                init_w = min(self.src_w, 640)
+                init_h = max(1, int(self.src_h * (init_w / float(self.src_w))))
+                self.yunet = cv2.FaceDetectorYN.create(
+                    str(yunet_path), "", (init_w, init_h),
+                    score_threshold=0.5, nms_threshold=0.3, top_k=5000
+                )
+                self._yunet_input_size = (init_w, init_h)
+                self.detector_name = "yunet"
+            except Exception as e:
+                print(f"[StreamerSplitTracker] YuNet load failed ({e}), falling back to Haar cascade.")
+                self.yunet = None
         
         cascade_path = Path("assets/haarcascade_frontalface_default.xml")
         if not cascade_path.exists():
@@ -212,10 +286,10 @@ class StreamerSplitTracker:
             cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
         self.haar_cascade = cv2.CascadeClassifier(str(cascade_path))
 
-    def detect_facecam_box(self, frame_bgr: np.ndarray, detect_w: int = 960) -> Tuple[int, int, int, int]:
+    def detect_facecam_box(self, frame_bgr: np.ndarray, detect_w: int = 640) -> Tuple[int, int, int, int]:
         """
-        Detects streamer face and expands to natural square/card framing box.
-        If manual mode is specified and manual_cam_box is provided, returns that.
+        Detects streamer face and expands to natural square/card framing box using YuNet (or Haar fallback).
+        Holds the last good box on detection misses.
         """
         if self.mode == "manual" and self.manual_cam_box:
             mx, my, mw, mh = self.manual_cam_box
@@ -223,35 +297,51 @@ class StreamerSplitTracker:
             my = max(0, min(self.src_h - 10, int(my)))
             mw = max(10, min(self.src_w - mx, int(mw)))
             mh = max(10, min(self.src_h - my, int(mh)))
-            return (mx, my, mw, mh)
+            self.last_hit = True
+            self.last_cam_box = (mx, my, mw, mh)
+            return self.last_cam_box
 
         default_w = int(self.src_w * 0.32)
         default_h = int(default_w * 0.68)
         default_box = (0, 0, default_w, default_h)
         
-        if self.haar_cascade.empty() or frame_bgr is None:
-            return default_box
+        if frame_bgr is None:
+            self.last_hit = False
+            return self.last_cam_box or default_box
             
         detect_w = min(self.src_w, detect_w)
         scale = detect_w / float(self.src_w)
-        detect_h = int(self.src_h * scale)
+        detect_h = max(1, int(self.src_h * scale))
         small = cv2.resize(frame_bgr, (detect_w, detect_h), interpolation=cv2.INTER_LINEAR)
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        gray = cv2.equalizeHist(gray)
-        
-        min_dim = max(18, int(30 * scale))
-        faces = self.haar_cascade.detectMultiScale(
-            gray,
-            scaleFactor=1.10,
-            minNeighbors=4,
-            minSize=(min_dim, min_dim)
-        )
-        if len(faces) == 0:
-            return default_box
-            
-        faces = sorted(faces, key=lambda b: b[2] * b[3], reverse=True)
-        bx, by, bw, bh = faces[0]
-        
+
+        bx = by = bw = bh = None
+        if self.yunet is not None:
+            if self._yunet_input_size != (detect_w, detect_h):
+                self.yunet.setInputSize((detect_w, detect_h))
+                self._yunet_input_size = (detect_w, detect_h)
+            _, faces = self.yunet.detect(small)
+            if faces is not None and len(faces) > 0:
+                best = max(faces, key=lambda b: float(b[2]) * float(b[3]) * float(b[14]))
+                bx, by, bw, bh = float(best[0]), float(best[1]), float(best[2]), float(best[3])
+        elif not self.haar_cascade.empty():
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            gray = cv2.equalizeHist(gray)
+            min_dim = max(18, int(30 * scale))
+            faces = self.haar_cascade.detectMultiScale(
+                gray,
+                scaleFactor=1.10,
+                minNeighbors=4,
+                minSize=(min_dim, min_dim)
+            )
+            if len(faces) > 0:
+                faces = sorted(faces, key=lambda b: b[2] * b[3], reverse=True)
+                bx, by, bw, bh = float(faces[0][0]), float(faces[0][1]), float(faces[0][2]), float(faces[0][3])
+
+        if bx is None:
+            self.last_hit = False
+            return self.last_cam_box or default_box
+
+        self.last_hit = True
         bx = float(bx) / scale
         by = float(by) / scale
         bw = float(bw) / scale
@@ -269,7 +359,8 @@ class StreamerSplitTracker:
         cx1 = max(0, min(self.src_w - cam_w, cx1))
         cy1 = max(0, min(self.src_h - cam_h, cy1))
         
-        return (cx1, cy1, cam_w, cam_h)
+        self.last_cam_box = (cx1, cy1, cam_w, cam_h)
+        return self.last_cam_box
 
     def composite_streamer_frame(
         self,
@@ -296,8 +387,8 @@ class StreamerSplitTracker:
         bg_y = max(0, (scaled_h - small_h) // 2)
         bg_crop = bg_small[bg_y:bg_y + small_h, bg_x:bg_x + small_w]
         blurred_small = cv2.GaussianBlur(bg_crop, (19, 19), 0)
-        canvas = cv2.resize(blurred_small, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-        canvas = (canvas * 0.55).astype(np.uint8)
+        darkened_small = cv2.LUT(blurred_small, _DARKEN_LUT)
+        canvas = cv2.resize(darkened_small, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
         # 2. Extract webcam card
         cx1, cy1, cw, ch = cam_box
@@ -320,6 +411,10 @@ class StreamerSplitTracker:
         g_box = game_box or self.manual_game_box
         game_disp_w = target_w
         game_disp_h = min(int(target_h * 0.52), int(target_w * (self.src_h / float(self.src_w)) * 1.35))
+        if self.cam_placement != "bottom":
+            game_y = 60 + cam_disp_h + 30
+            if game_y + game_disp_h > target_h:
+                game_disp_h = max(1, target_h - game_y)
 
         if g_box and len(g_box) == 4 and g_box[2] > 20 and g_box[3] > 20:
             gx1, gy1, gw, gh = g_box
@@ -360,9 +455,6 @@ class StreamerSplitTracker:
             canvas[cam_y:cam_y + cam_disp_h, cam_x:cam_x + cam_disp_w] = cam_resized
             
             game_y = cam_y + cam_disp_h + 30
-            if game_y + game_disp_h > target_h:
-                game_disp_h = target_h - game_y
-                game_resized = cv2.resize(game_crop, (game_disp_w, game_disp_h), interpolation=cv2.INTER_LINEAR)
             canvas[game_y:game_y + game_disp_h, 0:game_disp_w] = game_resized
 
         return canvas

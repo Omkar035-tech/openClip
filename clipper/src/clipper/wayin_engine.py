@@ -14,8 +14,11 @@ import sys
 import json
 import time
 import math
+import random
 from pathlib import Path
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
+
+_GEMINI_VALIDATED_CACHE: Dict[Tuple[str, ...], List[str]] = {}
 
 class WayinPipelineEngine:
     """
@@ -64,6 +67,98 @@ class WayinPipelineEngine:
             config.get("models", {}).get("gemini_api_key") or
             os.getenv("GEMINI_API_KEY", "")
         ).strip()
+        self.gemini_models = config.get("models", {}).get("gemini_models") or [
+            "gemini-3.5-flash",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-pro",
+        ]
+        self.last_failures: List[str] = []
+
+    def _is_permanent_error(self, err: Exception) -> bool:
+        msg = str(err)
+        return any(code in msg for code in ("404", "NOT_FOUND", "400", "INVALID_ARGUMENT"))
+
+    def _is_transient_error(self, err: Exception) -> bool:
+        msg = str(err)
+        return any(code in msg for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "500", "INTERNAL"))
+
+    def validate_gemini_models(self, client: Any) -> List[str]:
+        """
+        Validates the configured Gemini model chain once per process with a tiny real call per model.
+        Drops 404/400 models immediately; keeps working or transiently-busy (503/429) models.
+        """
+        cache_key = tuple(self.gemini_models)
+        if cache_key in _GEMINI_VALIDATED_CACHE:
+            return _GEMINI_VALIDATED_CACHE[cache_key]
+
+        from google.genai import types
+        valid: List[str] = []
+        tiny_cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.0, max_output_tokens=16)
+        for m in self.gemini_models:
+            try:
+                resp = client.models.generate_content(model=m, contents='Return {"ok":true}', config=tiny_cfg)
+                if resp and getattr(resp, "text", None):
+                    valid.append(m)
+                    print(f"[Wayin Engine] Startup model check OK: {m}")
+            except Exception as e:
+                if self._is_permanent_error(e):
+                    print(f"[Wayin Engine] Startup model check DROPPED {m} (permanent): {e}")
+                else:
+                    # Keep transient 503/429 models in chain
+                    valid.append(m)
+                    print(f"[Wayin Engine] Startup model check KEPT {m} (transient): {e}")
+
+        if not valid:
+            valid = list(self.gemini_models)
+        _GEMINI_VALIDATED_CACHE[cache_key] = valid
+        return valid
+
+    def call_gemini_json(
+        self,
+        prompt_text: str,
+        max_retries: int = 2,
+        base_backoff: float = 2.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Calls Gemini with response_mime_type=application/json, exponential backoff + jitter
+        on 503/429/500, and immediate failover on 404/400.
+        """
+        if not self.gemini_key:
+            return None
+
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=self.gemini_key)
+        models_to_try = self.validate_gemini_models(client)
+        gen_cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3)
+
+        for m in models_to_try:
+            for attempt in range(max_retries + 1):
+                try:
+                    res = client.models.generate_content(model=m, contents=prompt_text, config=gen_cfg)
+                    if not res or not res.text:
+                        raise ValueError("Empty response from Gemini")
+                    clean_json = res.text.strip()
+                    if "```json" in clean_json:
+                        clean_json = clean_json.split("```json")[1].split("```")[0].strip()
+                    elif "```" in clean_json:
+                        clean_json = clean_json.split("```")[1].split("```")[0].strip()
+                    return json.loads(clean_json)
+                except Exception as e:
+                    err_str = f"{m} (attempt {attempt + 1}): {e}"
+                    self.last_failures.append(err_str)
+                    if self._is_permanent_error(e):
+                        print(f"[Wayin Engine] {m} permanent error, failing over immediately: {e}")
+                        break
+                    if attempt < max_retries and (self._is_transient_error(e) or isinstance(e, (json.JSONDecodeError, ValueError))):
+                        delay = base_backoff * (2 ** attempt) + random.uniform(0.0, 1.0)
+                        print(f"[Wayin Engine] {m} transient error ({e}); retrying in {delay:.1f}s...")
+                        time.sleep(delay)
+                    else:
+                        print(f"[Wayin Engine] {m} exhausted retries: {e}")
+                        break
+        return None
 
     def score_first_3_seconds(self, words: List[Dict[str, Any]], t_start: float) -> Dict[str, Any]:
         """
@@ -253,24 +348,26 @@ CANDIDATES:
         user_prompt: Optional[str] = None
     ) -> Optional[List[Dict[str, Any]]]:
         """
-        Fallback layer 1: Gemini Flash multimodal reasoning.
+        Fallback layer 1: Gemini Flash multimodal reasoning with structured JSON, retry & failover.
         """
         if not self.gemini_key:
             return None
 
-        print("[Wayin Engine] Attempting Fallback 1: Google Gemini API...")
-        try:
-            from google import genai
-            client = genai.Client(api_key=self.gemini_key)
+        sel_cfg = self.config.get("selection", {})
+        llm_limit = int(sel_cfg.get("llm_candidate_limit", 14))
+        pool = candidates[:llm_limit]
 
+        print(f"[Wayin Engine] Querying Gemini API ({len(pool)} candidates, requesting {n_clips})...")
+        try:
             condensed = []
-            for idx, c in enumerate(candidates[:14], 1):
+            for idx, c in enumerate(pool, 1):
                 condensed.append({
                     "id": idx,
                     "start": c["start"],
                     "end": c["end"],
                     "duration": c["duration"],
                     "hook_3s": c["hook_eval"]["hook_text"],
+                    "acoustic_energy": c.get("energy_score", 70.0),
                     "text": c["text"]
                 })
 
@@ -302,30 +399,13 @@ Return ONLY valid JSON in this exact structure:
 CANDIDATES:
 {json.dumps(condensed, indent=1)}
 """
-            models_to_try = ["gemini-3.8-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
-            res = None
-            for m in models_to_try:
-                try:
-                    res = client.models.generate_content(model=m, contents=prompt_text)
-                    if res and res.text:
-                        break
-                except Exception:
-                    continue
-
-            if not res or not res.text:
+            parsed = self.call_gemini_json(prompt_text)
+            if not parsed:
                 return None
 
-            clean_json = res.text.strip()
-            if "```json" in clean_json:
-                clean_json = clean_json.split("```json")[1].split("```")[0].strip()
-            elif "```" in clean_json:
-                clean_json = clean_json.split("```")[1].split("```")[0].strip()
-
-            parsed = json.loads(clean_json)
             selected = parsed.get("selected_clips", [])
-
             results = []
-            id_map = {idx: c for idx, c in enumerate(candidates[:14], 1)}
+            id_map = {idx: c for idx, c in enumerate(pool, 1)}
 
             for item in selected:
                 cid = item.get("candidate_id")
@@ -346,6 +426,190 @@ CANDIDATES:
         except Exception as e:
             print(f"[Wayin Engine] Gemini selection notice: {e}. Falling back to VideoClipFinder 62-tag taxonomy.")
             return None
+
+    @staticmethod
+    def _parse_time_to_sec(val: Any) -> Optional[float]:
+        if isinstance(val, (int, float)):
+            return float(val)
+        if not isinstance(val, str):
+            return None
+        s = val.strip()
+        if ":" in s:
+            parts = s.split(":")
+            try:
+                if len(parts) == 2:
+                    return int(parts[0]) * 60 + float(parts[1])
+                if len(parts) == 3:
+                    return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+            except ValueError:
+                return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    def select_with_full_transcript(
+        self,
+        transcript: List[Dict[str, Any]],
+        features: Dict[str, Any],
+        config: Dict[str, Any],
+        n_clips: int = 5,
+        user_prompt: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """
+        Full-transcript mode: sends condensed [MM:SS] transcript to Gemini, requests n_clips*2
+        proposals with start/end times, snaps to word boundaries, and validates bounds/durations.
+        """
+        if not self.gemini_key or not transcript:
+            return None
+
+        from bisect import bisect_left
+        from .audio_features import get_window_energy
+        from . import strip_emojis
+
+        all_words = [w for s in transcript for w in s.get("words", []) if w.get("word", "").strip()]
+        if not all_words:
+            return None
+
+        word_starts = [float(w["start"]) for w in all_words]
+        video_dur = float(features.get("duration") or transcript[-1].get("end", 0.0) or word_starts[-1])
+        clip_cfg = config.get("clip", {})
+        min_dur = float(clip_cfg.get("min_duration", 35.0))
+        max_dur = float(clip_cfg.get("max_duration", 120.0))
+
+        lines = []
+        for s in transcript:
+            st = float(s.get("start", 0.0))
+            mm, ss = int(st // 60), int(st % 60)
+            txt = str(s.get("text", "")).strip()
+            if txt:
+                lines.append(f"[{mm:02d}:{ss:02d}] {txt}")
+        condensed_transcript = "\n".join(lines)
+
+        ask_n = n_clips * 2
+        prompt_text = f"""You are the Wayin.ai viral shorts clipping engine.
+Read this entire timestamped transcript ({video_dur/60:.1f} minutes) and propose {ask_n} standalone viral short clips ({min_dur:.0f}s to {max_dur:.0f}s each).
+Pick moments with strong 1-3s opening hooks, complete story arcs, humor/shock/drama, and clean endings.
+{f'USER FOCUS PROMPT: {user_prompt}' if user_prompt else ''}
+
+Return ONLY valid JSON:
+{{
+  "selected_clips": [
+    {{
+      "start_time": "MM:SS",
+      "end_time": "MM:SS",
+      "viral_title": "Catchy Short Title (Max 60 chars)",
+      "hook_score": 94,
+      "virality_score": 92,
+      "primary_mood": "intense",
+      "key_punchline": "Exact climax quote",
+      "selection_reason": "Why this moment retains viewers"
+    }}
+  ]
+}}
+
+TRANSCRIPT:
+{condensed_transcript}
+"""
+        print(f"[Wayin Engine] Full-transcript mode: sending {len(lines)} segments ({len(condensed_transcript)} chars), requesting {ask_n} proposals...")
+        router = None
+        llm_res = None
+        try:
+            from .llm import get_llm_router
+            router = get_llm_router(self.config)
+            llm_res = router.route_generate_json(
+                prompt=prompt_text,
+                system="You are a professional video editor and virality algorithm scientist. Always respond with pure valid JSON.",
+                max_tokens=4096,
+                temperature=0.3,
+                expected_keys=("selected_clips",),
+            )
+        except Exception as e:
+            print(f"[Wayin Engine] Router full_transcript error: {e}")
+
+        if llm_res:
+            parsed = llm_res["data"]
+            used_provider = llm_res.get("provider", "gemini")
+            used_model = llm_res.get("model", "")
+            used_latency = llm_res.get("latency_ms", 0.0)
+            print(f"[Wayin Engine] Full-transcript answered by {used_provider}/{used_model} ({used_latency}ms)")
+        else:
+            parsed = self.call_gemini_json(prompt_text)
+            used_provider = "gemini"
+            used_model = "fallback"
+            used_latency = 0.0
+        if not parsed:
+            return None
+
+        proposals = parsed.get("selected_clips", [])
+        results: List[Dict[str, Any]] = []
+
+        for item in proposals:
+            raw_s = self._parse_time_to_sec(item.get("start_time", item.get("start")))
+            raw_e = self._parse_time_to_sec(item.get("end_time", item.get("end")))
+            if raw_s is None or raw_e is None or raw_s < 0 or raw_e <= raw_s or raw_s >= video_dur:
+                continue
+
+            # Snap start and end to nearest word boundaries
+            i_start = min(len(all_words) - 1, max(0, bisect_left(word_starts, raw_s)))
+            if i_start > 0 and abs(all_words[i_start - 1]["start"] - raw_s) < abs(all_words[i_start]["start"] - raw_s):
+                i_start -= 1
+
+            i_end = min(len(all_words) - 1, max(i_start, bisect_left(word_starts, raw_e)))
+            while i_end < len(all_words) - 1 and all_words[i_end]["end"] < raw_e:
+                i_end += 1
+
+            snapped_start = float(all_words[i_start]["start"])
+            # Adjust end index to satisfy min_dur <= dur <= max_dur
+            while i_end > i_start and (float(all_words[i_end]["end"]) - snapped_start) > max_dur:
+                i_end -= 1
+            while i_end < len(all_words) - 1 and (float(all_words[i_end]["end"]) - snapped_start) < min_dur:
+                i_end += 1
+
+            snapped_end = float(all_words[i_end]["end"]) + 0.35
+            snapped_end = min(video_dur, snapped_end)
+            dur = snapped_end - snapped_start
+            if dur < min_dur or dur > max_dur + 0.5 or snapped_start < 0.0 or snapped_end > video_dur:
+                continue
+
+            clip_words = all_words[i_start:i_end + 1]
+            clip_text = " ".join(w["word"].strip() for w in clip_words)
+            energy = get_window_energy(features, snapped_start, snapped_end)
+            clean_title = strip_emojis(str(item.get("viral_title", ""))).strip() or "Viral Highlight"
+            mood_name = str(item.get("primary_mood", "intense")).lower()
+
+            results.append({
+                "start": round(snapped_start, 2),
+                "end": round(snapped_end, 2),
+                "duration": round(dur, 2),
+                "hook_text": " ".join(w["word"].strip() for w in clip_words[:6]),
+                "score_hook": float(item.get("hook_score", 85.0)),
+                "score_standalone": 85.0,
+                "score_emotion": 85.0,
+                "score_payoff": 85.0,
+                "score_total": float(item.get("virality_score", 85.0)),
+                "energy_score": energy,
+                "reason": str(item.get("selection_reason", "Full-transcript Gemini selection")),
+                "suggested_title": clean_title,
+                "keywords_to_emphasize": [w["word"].strip(" ,.!?").upper() for w in clip_words[:4] if len(w["word"].strip()) > 3],
+                "text": clip_text,
+                "words": clip_words,
+                "mood": {
+                    "primary_mood": mood_name,
+                    "secondary_mood": "lighthearted",
+                    "energy_0_to_10": 7.5,
+                    "valence_-1_to_1": 0.5,
+                    "theme": "highlight",
+                    "genre_hints": [mood_name, "intense", "playful"],
+                    "bpm_range": [110, 135],
+                    "music_prompt": f"{mood_name} background groove"
+                },
+                "architecture": f"openClip 2.0 (Full Transcript via {used_provider}/{used_model})",
+                "llm_provider": used_provider,
+                "llm_model": used_model,
+            })
+
+        return results if results else None
 
     def run_wayin_selection(
         self,
@@ -390,19 +654,100 @@ CANDIDATES:
             c_copy["architecture"] = "openClip 2.0 (Wayin.ai Engine)"
             enriched.append(c_copy)
 
-        enriched.sort(key=lambda x: x["score_total"], reverse=True)
+        self.last_failures = []
+        sel_cfg = self.config.get("selection", {})
+        presort = bool(sel_cfg.get("presort_by_wayin_pre", True))
+        if presort:
+            enriched.sort(key=lambda x: x["score_total"], reverse=True)
 
-        # 1. Primary Engine: Groq LPU
-        groq_selected = self.select_with_groq(enriched, n_clips=n_clips, user_prompt=user_prompt)
-        if groq_selected and len(groq_selected) >= 1:
-            return groq_selected[:n_clips]
+        # Request extra candidates when post-selection filtering (min gap / outro / end exclusion) is enabled
+        has_post_filter = (
+            float(sel_cfg.get("min_clip_gap_sec", 0.0)) > 0.0
+            or float(sel_cfg.get("exclude_end_sec", 0.0)) > 0.0
+            or bool(sel_cfg.get("exclude_outro_phrases", False))
+        )
+        ask_n = n_clips * 2 if has_post_filter else n_clips
 
-        # 2. Fallback 1: Gemini API
-        gemini_selected = self.select_with_gemini(enriched, n_clips=n_clips, user_prompt=user_prompt)
-        if gemini_selected and len(gemini_selected) >= 1:
-            return gemini_selected[:n_clips]
+        # 0. Unified Multi-Provider Router (Gemini -> Groq -> OpenRouter by priority)
+        try:
+            from .llm import get_llm_router
+            router = get_llm_router(self.config)
+            sel_cfg = self.config.get("selection", {})
+            llm_limit = int(sel_cfg.get("llm_candidate_limit", 14))
+            pool = enriched[:llm_limit]
+            condensed = [
+                {
+                    "id": idx,
+                    "start": c["start"],
+                    "end": c["end"],
+                    "duration": c["duration"],
+                    "hook_3s": c["hook_eval"]["hook_text"],
+                    "acoustic_energy": c.get("energy_score", 70.0),
+                    "text": c["text"],
+                }
+                for idx, c in enumerate(pool, 1)
+            ]
+            prompt_text = f"""You are the Wayin.ai viral shorts clipping engine.
+Evaluate these candidate clips extracted from a video transcript.
+Select the top {ask_n} clips that will achieve the highest retention on TikTok, YouTube Shorts, and Instagram Reels.
 
-        # 3. Fallback 2: Offline VideoClipFinder 62-tag mathematical ranking
+EVALUATION CRITERIA:
+1. Hook Strength (40%): Does the first 2-3 seconds stop the scroll with an intriguing premise, curiosity gap, or bold statement?
+2. Narrative Completeness (30%): Does the clip tell a self-contained story or point with a clear punchline / conclusion?
+3. Emotional Engagement (30%): Is the content funny, shocking, educational, or motivational?
+{f'USER FOCUS PROMPT: {user_prompt}' if user_prompt else ''}
+
+Return ONLY valid JSON in this exact structure:
+{{
+  "selected_clips": [
+    {{
+      "candidate_id": 1,
+      "viral_title": "Catchy YouTube Shorts Title",
+      "hook_score": 94,
+      "virality_score": 91,
+      "primary_mood": "intense",
+      "key_punchline": "The exact climax punchline quote",
+      "selection_reason": "High curiosity hook in opening 2 seconds with clean resolution"
+    }}
+  ]
+}}
+
+CANDIDATES:
+{json.dumps(condensed, indent=1)}
+"""
+            llm_res = router.route_generate_json(
+                prompt=prompt_text,
+                system="You are a professional video editor and virality algorithm scientist. Always respond with pure valid JSON.",
+                max_tokens=4096,
+                temperature=0.3,
+                expected_keys=("selected_clips",),
+            )
+            if llm_res and isinstance(llm_res.get("data"), dict):
+                selected = llm_res["data"].get("selected_clips", [])
+                id_map = {idx: c for idx, c in enumerate(pool, 1)}
+                routed_results = []
+                from . import strip_emojis
+                for item in selected:
+                    cid = item.get("candidate_id")
+                    if cid in id_map:
+                        base = dict(id_map[cid])
+                        clean_title = strip_emojis(item.get("viral_title", base["suggested_title"]))
+                        base["suggested_title"] = clean_title if clean_title.strip() else base["suggested_title"]
+                        base["score_hook"] = float(item.get("hook_score", base["score_hook"]))
+                        base["score_total"] = float(item.get("virality_score", base["score_total"]))
+                        base["reason"] = item.get("selection_reason", base["reason"])
+                        base["llm_provider"] = llm_res.get("provider")
+                        base["llm_model"] = llm_res.get("model")
+                        if "primary_mood" in item:
+                            base["mood"]["primary_mood"] = item["primary_mood"]
+                        routed_results.append(base)
+                if routed_results:
+                    print(f"[Wayin Engine] Windows mode answered by {llm_res.get('provider')}/{llm_res.get('model')} ({llm_res.get('latency_ms')}ms)")
+                    return routed_results
+        except Exception as e:
+            print(f"[Wayin Engine] Router windows fallback notice: {e}")
+
+        # 1. Legacy Fallback: Offline VideoClipFinder 62-tag mathematical ranking
         print("[Wayin Engine] Using VideoClipFinder 62-Tag Mathematical Scoring Engine (Offline).")
         final_clips = []
         for c in enriched:
@@ -413,7 +758,7 @@ CANDIDATES:
                     break
             if not overlap:
                 final_clips.append(c)
-            if len(final_clips) == n_clips:
+            if len(final_clips) == ask_n:
                 break
 
         return final_clips

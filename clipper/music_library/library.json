@@ -743,5 +743,85 @@
       31.02185941043084,
       31.741678004535146
     ]
+  },
+  {
+    "id": "inspired",
+    "title": "Inspired",
+    "artist": "Kevin MacLeod",
+    "file": "tracks/inspired.mp3",
+    "bpm": 110.0,
+    "duration": 210.0,
+    "rms_energy": 0.08,
+    "moods": [
+      "inspiring",
+      "uplifting",
+      "motivational",
+      "warm",
+      "growth"
+    ],
+    "energy": 6.5,
+    "valence": 0.8,
+    "instrumental_only": true,
+    "beat_times": []
+  },
+  {
+    "id": "lobby_time",
+    "title": "Lobby Time",
+    "artist": "Kevin MacLeod",
+    "file": "tracks/lobby_time.mp3",
+    "bpm": 95.0,
+    "duration": 193.0,
+    "rms_energy": 0.08,
+    "moods": [
+      "chill",
+      "lo-fi",
+      "relaxed",
+      "casual",
+      "jazz"
+    ],
+    "energy": 4.0,
+    "valence": 0.6,
+    "instrumental_only": true,
+    "beat_times": []
+  },
+  {
+    "id": "fuzzball_parade",
+    "title": "Fuzzball Parade",
+    "artist": "Kevin MacLeod",
+    "file": "tracks/fuzzball_parade.mp3",
+    "bpm": 132.0,
+    "duration": 152.0,
+    "rms_energy": 0.08,
+    "moods": [
+      "playful",
+      "upbeat",
+      "gaming",
+      "retro",
+      "fun"
+    ],
+    "energy": 8.0,
+    "valence": 0.9,
+    "instrumental_only": true,
+    "beat_times": []
+  },
+  {
+    "id": "ghostpocalypse_7",
+    "title": "Ghostpocalypse - 7 Master",
+    "artist": "Kevin MacLeod",
+    "file": "tracks/ghostpocalypse_7.mp3",
+    "bpm": 80.0,
+    "duration": 140.0,
+    "rms_energy": 0.08,
+    "moods": [
+      "dark",
+      "horror",
+      "suspense",
+      "scary",
+      "tense"
+    ],
+    "energy": 6.0,
+    "valence": -0.8,
+    "instrumental_only": true,
+    "beat_times": []
   }
 ]

@@ -11,7 +11,8 @@ from typing import Dict, List, Any, Optional
 from .reframe import FaceTracker, StreamerSplitTracker
 from .camera import VirtualCamera
 from .captions import CaptionRenderer, chunk_words, generate_srt, generate_ass
-from .music import select_track_for_clip
+from .promos import PromoRenderer
+from .music import select_track_for_clip, get_track_by_id
 from .mix import mix_audio_track
 from .hardware import get_h264_encoder_params
 
@@ -33,6 +34,8 @@ def render_short_clip(
     - Voice cleanup + sidechain ducked background music
     - Automated QA checks
     """
+    import time
+    t_clip_start = time.perf_counter()
     output_dir.mkdir(parents=True, exist_ok=True)
     clip_id_str = f"short_{clip_idx:02d}"
     out_mp4 = output_dir / f"{clip_id_str}.mp4"
@@ -73,7 +76,7 @@ def render_short_clip(
     except Exception:
         pass
     
-    # 1. Select mood-matched music track
+    # 1. Select mood-matched or user-chosen music track
     # Check if music is disabled by configuration or if user selected 'none'
     custom_track = clip_meta.get("custom_track_id")
     music_enabled = config.get("music", {}).get("enabled", True)
@@ -83,11 +86,13 @@ def render_short_clip(
         print(f"[{clip_id_str.upper()}] Background OST disabled ('none' or disabled in config).")
     else:
         library_dir = config.get("music", {}).get("library_dir", "music_library")
-        matched_music = select_track_for_clip(clip_meta, library_dir=library_dir, excluded_ids=excluded_music_ids)
+        matched_music = get_track_by_id(custom_track, library_dir) if (custom_track and custom_track != "auto") else None
+        if not matched_music:
+            matched_music = select_track_for_clip(clip_meta, library_dir=library_dir, excluded_ids=excluded_music_ids)
         music_file = matched_music["abs_file_path"] if matched_music else None
         if matched_music:
             excluded_music_ids.append(matched_music["id"])
-            print(f"[{clip_id_str.upper()}] Mood-matched music: '{matched_music['title']}' by {matched_music['artist']}")
+            print(f"[{clip_id_str.upper()}] Selected music: '{matched_music['title']}' by {matched_music['artist']}")
         
     # 2. Setup video input
     cap = cv2.VideoCapture(video_path)
@@ -139,6 +144,7 @@ def render_short_clip(
     manual_cam_box = config.get("clip", {}).get("manual_cam_box", None)
     manual_game_box = config.get("clip", {}).get("manual_game_box", None)
     
+    t_track_start = time.perf_counter()
     if layout_mode == "streamer_split":
         print(f"[{clip_id_str.upper()}] Initializing Streamer Layout (placement: {cam_placement}, mode: {streamer_mode}, target: {target_w}x{target_h})...")
         split_tracker = StreamerSplitTracker(
@@ -151,22 +157,36 @@ def render_short_clip(
         )
         if streamer_mode == "manual" and manual_cam_box:
             streamer_cam_box = tuple(manual_cam_box)
+            print(f"[{clip_id_str.upper()}] Face detection hit rate (manual): 1/1 (100.0%)")
         else:
             cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
             sample_boxes = []
+            hits = 0
+            samples = 0
             for _ in range(min(25, max(1, num_frames))):
                 r, f = cap.read()
                 if r:
-                    sample_boxes.append(split_tracker.detect_facecam_box(f))
+                    samples += 1
+                    box = split_tracker.detect_facecam_box(f)
+                    if split_tracker.last_hit:
+                        hits += 1
+                        sample_boxes.append(box)
+            hit_pct = (100.0 * hits / samples) if samples > 0 else 0.0
+            print(f"[{clip_id_str.upper()}] Face detection hit rate ({split_tracker.detector_name}): {hits}/{samples} ({hit_pct:.1f}%)")
             streamer_cam_box = sample_boxes[len(sample_boxes) // 2] if sample_boxes else (0, 0, int(src_w * 0.32), int(src_w * 0.32 * 0.65))
     elif layout_mode == "podcast_vertical":
+        track_step = max(1, int(round(src_fps / 5.0)))
         tracker = FaceTracker(
             src_w, src_h,
             target_w=target_w, target_h=target_h,
-            alpha=cam_alpha, deadband_px=deadband_px, step=4
+            alpha=cam_alpha, deadband_px=deadband_px, step=track_step
         )
-        print(f"[{clip_id_str.upper()}] Computing face tracking across {num_frames} frames (target {target_w}x{target_h}, alpha={cam_alpha}, deadband={deadband_px}px)...")
+        print(f"[{clip_id_str.upper()}] Computing face tracking across {num_frames} frames (step={track_step}, ~5/s, target {target_w}x{target_h}, alpha={cam_alpha}, deadband={deadband_px}px)...")
         cx_trajectory = tracker.compute_trajectory(cap, start_frame, num_frames)
+        hit_pct = (100.0 * tracker.last_hit_count / tracker.last_sample_count) if tracker.last_sample_count > 0 else 0.0
+        print(f"[{clip_id_str.upper()}] Face detection hit rate ({tracker.detector_name}): {tracker.last_hit_count}/{tracker.last_sample_count} ({hit_pct:.1f}%)")
+    t_track_sec = time.perf_counter() - t_track_start
+    print(f"[TIMING] [{clip_id_str.upper()}] Face tracking: {t_track_sec:.2f}s")
     
     # 4. Prepare kinetic captions (Robust cross-platform font resolution)
     font_file = config.get("captions", {}).get("font_file", "Montserrat-ExtraBold.ttf")
@@ -189,6 +209,7 @@ def render_short_clip(
         caption_cfg["position_ratio"] = 0.405
     caption_renderer = CaptionRenderer(str(font_path), caption_cfg)
     phrases = chunk_words(words, max_words=config.get("captions", {}).get("max_words_per_phrase", 3))
+    promo_renderer = PromoRenderer(config.get("promos"))
     
     # 5. Virtual camera & effects
     camera = VirtualCamera(config)
@@ -199,23 +220,26 @@ def render_short_clip(
     enc_params = get_h264_encoder_params(encoder_hw)
     print(f"[{clip_id_str.upper()}] Video encoder: {' '.join(enc_params[:2])} (mode: {encoder_hw})")
 
+    out_num_frames = max(1, int(round(duration * target_fps)))
     cmd_ffmpeg = [
         "ffmpeg", "-y",
         "-f", "rawvideo",
         "-vcodec", "rawvideo",
         "-s", f"{target_w}x{target_h}",
         "-pix_fmt", "bgr24",
-        "-r", str(src_fps),
+        "-r", str(target_fps),
         "-i", "-",
-        "-vf", f"fps={target_fps}",
     ] + enc_params + [str(temp_raw_video)]
     
     pipe = subprocess.Popen(cmd_ffmpeg, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
     
     cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
     keywords_upper = set(k.upper() for k in clip_meta.get("keywords_to_emphasize", []))
+    t_frames_start = time.perf_counter()
     
-    for f_idx in range(num_frames):
+    cur_src_idx = 0
+    last_frame = None
+    for out_idx in range(out_num_frames):
         if cancel_event is not None and cancel_event.is_set():
             try:
                 pipe.stdin.close()
@@ -226,11 +250,20 @@ def render_short_clip(
             cap.release()
             raise InterruptedError("Clip rendering cancelled by user.")
 
-        ret, frame = cap.read()
-        if not ret:
-            break
+        want_src_idx = int(round(out_idx * (src_fps / float(target_fps))))
+        if want_src_idx < cur_src_idx and last_frame is not None:
+            frame = last_frame
+        else:
+            while cur_src_idx < want_src_idx:
+                cap.grab()
+                cur_src_idx += 1
+            ret, frame = cap.read()
+            cur_src_idx += 1
+            if not ret:
+                break
+            last_frame = frame
             
-        cur_t_rel = f_idx / src_fps
+        cur_t_rel = out_idx / float(target_fps)
         cur_t_abs = t_start + cur_t_rel
         
         # Check punchline status
@@ -251,7 +284,7 @@ def render_short_clip(
             cur_crop_w = int(crop_w / zoom)
             cur_crop_h = int(crop_h / zoom)
             
-            cx = cx_trajectory[f_idx] if f_idx < len(cx_trajectory) else src_w / 2
+            cx = cx_trajectory[min(len(cx_trajectory) - 1, want_src_idx)] if cx_trajectory else src_w / 2
             x1 = int(cx - cur_crop_w / 2)
             x2 = x1 + cur_crop_w
             if x1 < 0:
@@ -268,29 +301,41 @@ def render_short_clip(
             resized = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
         
         # Apply camera visual effects (flash, progress bar)
-        effect_frame = camera.apply_effects(resized, f_idx, num_frames)
+        effect_frame = camera.apply_effects(resized, out_idx, out_num_frames)
         
-        # Overlay kinetic captions using fast direct ROI alpha blend (avoids full 6MB RGB-BGR conversions)
-        overlay = caption_renderer.render(target_w, target_h, cur_t_abs, phrases)
-        bbox = overlay.getbbox()
-        if bbox:
-            bx1, by1, bx2, by2 = bbox
-            cropped_ov = overlay.crop(bbox)
+        # Overlay kinetic captions using cached cropped strip + direct ROI alpha blend
+        cached_cap = caption_renderer.render_strip(target_w, target_h, cur_t_abs, phrases)
+        if cached_cap:
+            cropped_ov, (bx1, by1, bx2, by2) = cached_cap
             ov_np = np.asarray(cropped_ov)
             alpha = ov_np[:, :, 3:4].astype(np.float32) / 255.0
             fg_bgr = ov_np[:, :, 2::-1].astype(np.float32)
             roi = effect_frame[by1:by2, bx1:bx2].astype(np.float32)
             effect_frame[by1:by2, bx1:bx2] = (fg_bgr * alpha + roi * (1.0 - alpha)).astype(np.uint8)
+
+        # Overlay social promos layer
+        if promo_renderer.enabled:
+            cached_promo = promo_renderer.render_strip(target_w, target_h, cur_t_rel, duration)
+            if cached_promo:
+                p_ov, (px1, py1, px2, py2) = cached_promo
+                p_np = np.asarray(p_ov)
+                p_alpha = p_np[:, :, 3:4].astype(np.float32) / 255.0
+                p_bgr = p_np[:, :, 2::-1].astype(np.float32)
+                p_roi = effect_frame[py1:py2, px1:px2].astype(np.float32)
+                effect_frame[py1:py2, px1:px2] = (p_bgr * p_alpha + p_roi * (1.0 - p_alpha)).astype(np.uint8)
         
         pipe.stdin.write(effect_frame.tobytes())
         
     pipe.stdin.close()
     pipe.wait()
     cap.release()
+    t_frames_sec = time.perf_counter() - t_frames_start
+    print(f"[TIMING] [{clip_id_str.upper()}] Frame loop ({out_num_frames} frames): {t_frames_sec:.2f}s")
     import gc
     gc.collect()
     
     # 7. Extract raw voice segment
+    t_audio_start = time.perf_counter()
     temp_voice = temp_dir / "voice.wav"
     cmd_extract = [
         "ffmpeg", "-y",
@@ -307,8 +352,11 @@ def render_short_clip(
     # 8. Mix voice + music with sidechain ducking & mastering
     temp_mixed_audio = temp_dir / "mixed_master.wav"
     mix_audio_track(str(temp_voice), music_file, str(temp_mixed_audio), duration, config)
+    t_audio_sec = time.perf_counter() - t_audio_start
+    print(f"[TIMING] [{clip_id_str.upper()}] Audio extract + mix: {t_audio_sec:.2f}s")
     
     # 9. Final Mux
+    t_mux_start = time.perf_counter()
     cmd_mux = [
         "ffmpeg", "-y",
         "-i", str(temp_raw_video),
@@ -320,6 +368,9 @@ def render_short_clip(
         str(out_mp4)
     ]
     subprocess.run(cmd_mux, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    t_mux_sec = time.perf_counter() - t_mux_start
+    t_clip_total = time.perf_counter() - t_clip_start
+    print(f"[TIMING] [{clip_id_str.upper()}] Mux: {t_mux_sec:.2f}s | Total clip render: {t_clip_total:.2f}s")
     
     # 10. Generate accompanying assets (SRT, ASS, word JSON, manifest, credits, description)
     generate_srt(words, output_dir / f"{clip_id_str}.srt", t_offset=t_start)

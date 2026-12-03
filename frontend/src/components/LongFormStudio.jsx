@@ -22,7 +22,8 @@ import {
   Film,
   Trash2,
   Video,
-  Eye
+  Eye,
+  CircleChevronsRight
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -441,16 +442,17 @@ export function LongFormStudio({
                   if (playerRef.current) playerRef.current.currentTime -= 5
                 }}
                 className="h-8 px-2.5 rounded-xl border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-text)] text-xs"
+                title="Rewind 5s"
               >
-                ⏪ -5s
+                <CircleChevronsRight className="w-4 h-4 rotate-180" />
               </Button>
               <Button
                 size="sm"
                 onClick={togglePlay}
-                className="h-8 px-4 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold"
+                className="h-8 px-3 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold flex items-center justify-center"
+                title={isPlaying ? "Pause" : "Play"}
               >
-                {isPlaying ? <Pause className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current" />}
-                <span>{isPlaying ? "Pause" : "Play"}</span>
+                {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
               </Button>
               <Button
                 variant="outline"
@@ -459,8 +461,9 @@ export function LongFormStudio({
                   if (playerRef.current) playerRef.current.currentTime += 5
                 }}
                 className="h-8 px-2.5 rounded-xl border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-text)] text-xs"
+                title="Forward 5s"
               >
-                +5s ⏩
+                <CircleChevronsRight className="w-4 h-4" />
               </Button>
             </div>
 

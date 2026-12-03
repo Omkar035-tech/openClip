@@ -317,6 +317,7 @@ def score_with_local_engine(candidates: List[Dict[str, Any]]) -> List[Dict[str, 
             "keywords_to_emphasize": keywords_to_emphasize,
             "text": text,
             "words": words,
+            "energy_score": c.get("energy_score", 50.0),
             "mood": {
                 "primary_mood": primary_mood,
                 "secondary_mood": "lighthearted",
@@ -331,6 +332,66 @@ def score_with_local_engine(candidates: List[Dict[str, Any]]) -> List[Dict[str, 
         
     scored.sort(key=lambda x: x["score_total"], reverse=True)
     return scored
+
+OUTRO_PHRASES = [
+    "thanks for watching", "thank you for watching", "thank you so much for watching",
+    "thanks for tuning in", "until we meet again", "see you in the next",
+    "don't forget to subscribe", "like and subscribe", "came to an end",
+]
+
+def apply_post_selection_filters(
+    clips: List[Dict[str, Any]],
+    n_target: int,
+    video_duration: float,
+    config: Dict[str, Any],
+    excluded_intervals: Optional[List[Dict[str, float]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Post-selection filter:
+    - Excludes clips ending within the last `exclude_end_sec` seconds of the video.
+    - Excludes clips containing outro phrases when `exclude_outro_phrases` is enabled.
+    - Enforces disjointness, `excluded_intervals`, and `min_clip_gap_sec`.
+    """
+    sel_cfg = config.get("selection", {})
+    min_gap = float(sel_cfg.get("min_clip_gap_sec", 0.0))
+    exclude_end_sec = float(sel_cfg.get("exclude_end_sec", 0.0))
+    exclude_outro = bool(sel_cfg.get("exclude_outro_phrases", False))
+
+    filtered: List[Dict[str, Any]] = []
+    for c in clips:
+        if exclude_end_sec > 0.0 and video_duration > exclude_end_sec:
+            if float(c["end"]) > (video_duration - exclude_end_sec):
+                continue
+
+        if exclude_outro:
+            tlow = str(c.get("text", "")).lower()
+            if any(phrase in tlow for phrase in OUTRO_PHRASES):
+                continue
+
+        if excluded_intervals:
+            ex_overlap = False
+            for ex in excluded_intervals:
+                ex_s = float(ex.get("start", ex.get("source_start", 0.0)))
+                ex_e = float(ex.get("end", ex.get("source_end", 0.0)))
+                if not (c["end"] <= ex_s or c["start"] >= ex_e):
+                    ex_overlap = True
+                    break
+            if ex_overlap:
+                continue
+
+        too_close = False
+        for s in filtered:
+            if not (c["end"] + min_gap <= s["start"] or c["start"] >= s["end"] + min_gap):
+                too_close = True
+                break
+        if too_close:
+            continue
+
+        filtered.append(c)
+        if len(filtered) >= n_target:
+            break
+
+    return filtered
 
 def select_and_rank_clips(
     transcript: List[Dict[str, Any]],
@@ -385,14 +446,37 @@ def select_and_rank_clips(
 
     engine_arch = config.get("engine_architecture", "openclip_standard")
     user_prompt = config.get("wayin_prompt")
+    sel_cfg = config.get("selection", {})
+    selection_mode = sel_cfg.get("selection_mode", "windows")
+    video_duration = float(features.get("duration") or (transcript[-1].get("end", 0.0) if transcript else 0.0))
 
+    llm_enabled = bool(config.get("llm", {}).get("enabled", False))
     # Architecture Branching: openClip 2.0 (Wayin.ai Engine) vs Default openClip Standard
-    if engine_arch in ("wayin_2_0", "wayin"):
-        print("[Engine: openClip 2.0 (Wayin.ai Architecture)] Running Hook-First Virality & Hierarchical Analysis...")
+    if engine_arch in ("wayin_2_0", "wayin") or llm_enabled:
+        print(f"[Engine: openClip 2.0 (Wayin.ai Architecture, mode={selection_mode})] Running Hierarchical Analysis...")
         wayin_engine = WayinPipelineEngine(config)
-        scored_candidates = score_with_local_engine(candidates)
         n_target = config.get("general", {}).get("n_clips", 5)
-        final_clips = wayin_engine.run_wayin_selection(scored_candidates, n_clips=n_target, user_prompt=user_prompt)
+
+        raw_selected = None
+        if selection_mode == "full_transcript":
+            raw_selected = wayin_engine.select_with_full_transcript(
+                transcript, features, config, n_clips=n_target, user_prompt=user_prompt
+            )
+
+        if raw_selected is None:
+            scored_candidates = score_with_local_engine(candidates)
+            raw_selected = wayin_engine.run_wayin_selection(scored_candidates, n_clips=n_target, user_prompt=user_prompt)
+
+        final_clips = apply_post_selection_filters(
+            raw_selected, n_target, video_duration, config,
+            excluded_intervals=excluded_intervals if not excluded_intervals else None
+        )
+        # Backfill from local engine if post-selection filter dropped below n_target
+        if len(final_clips) < n_target:
+            scored_fallback = score_with_local_engine(candidates)
+            final_clips = apply_post_selection_filters(
+                final_clips + scored_fallback, n_target, video_duration, config
+            )
         
         with open(ranked_file, "w", encoding="utf-8") as f:
             json.dump(final_clips, f, indent=2)

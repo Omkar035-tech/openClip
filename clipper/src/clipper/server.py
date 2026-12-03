@@ -26,11 +26,18 @@ from clipper.transcribe import transcribe_video
 from clipper.audio_features import compute_audio_features
 from clipper.pick import select_and_rank_clips
 from clipper.render import render_short_clip
-from clipper.music import load_music_library, add_track_to_library
+from clipper.music import load_music_library, add_track_to_library, fetch_github_music_catalog, download_remote_track
 from clipper.hardware import detect_hardware
 from clipper.health import check_groq_health, check_gemini_health
+from clipper.llm import get_llm_router
 from clipper import strip_emojis
 from clipper.editor_routes import router as long_form_router
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(BASE_DIR / ".env")
+except Exception:
+    pass
 
 app = FastAPI(title="Clipper Studio API", version="1.0.0")
 
@@ -46,6 +53,16 @@ if dist_dir.exists():
 fonts_dir = BASE_DIR / "fonts"
 if fonts_dir.exists():
     app.mount("/fonts", StaticFiles(directory=fonts_dir, html=False), name="fonts")
+
+# Mount music library for direct browser audio preview
+music_lib_dir = BASE_DIR / "music_library"
+if music_lib_dir.exists():
+    app.mount("/music", StaticFiles(directory=music_lib_dir, html=False), name="music")
+
+# Mount promo assets for custom social promo icons
+promo_assets_dir = BASE_DIR / "promo_assets"
+promo_assets_dir.mkdir(parents=True, exist_ok=True)
+app.mount("/promo-assets", StaticFiles(directory=promo_assets_dir, html=False), name="promo-assets")
 
 
 app.include_router(long_form_router)
@@ -138,6 +155,108 @@ async def api_check_gemini_health(payload: Dict[str, Any]):
     key = payload.get("api_key") or os.getenv("GEMINI_API_KEY", "")
     return check_gemini_health(key)
 
+@app.post("/api/promos/upload-icon")
+async def api_upload_promo_icon(file: UploadFile = File(...)):
+    import uuid
+    ext = Path(file.filename or "icon.png").suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+        raise HTTPException(status_code=400, detail="Unsupported icon format. Use PNG, JPG, WEBP, or GIF.")
+    safe_stem = "".join(c for c in Path(file.filename or "icon").stem if c.isalnum() or c in ("-", "_"))[:32] or "icon"
+    out_name = f"{safe_stem}_{uuid.uuid4().hex[:8]}{ext}"
+    out_path = promo_assets_dir / out_name
+    content = await file.read()
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Icon file exceeds 5 MB limit.")
+    with open(out_path, "wb") as f:
+        f.write(content)
+    return {"status": "ok", "filename": out_name, "url": f"/promo-assets/{out_name}"}
+
+
+@app.get("/api/llm/providers")
+async def api_llm_providers():
+    router = get_llm_router(load_config())
+    return router.get_all_providers_status()
+
+@app.get("/api/llm/health")
+async def api_llm_health():
+    router = get_llm_router(load_config())
+    return router.get_all_providers_status()
+
+@app.post("/api/llm/providers/{provider}/key")
+async def api_llm_save_key(provider: str, payload: Dict[str, Any]):
+    api_key = str(payload.get("api_key", "")).strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="api_key is required")
+    try:
+        router = get_llm_router(load_config())
+        res = router.set_key_and_validate(provider, api_key)
+        log_event(f"[LLM] Saved key for {provider} ({res['key_masked']}), probe={res['probe']['status']}")
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.delete("/api/llm/providers/{provider}/key")
+async def api_llm_delete_key(provider: str):
+    try:
+        router = get_llm_router(load_config())
+        res = router.remove_key(provider)
+        log_event(f"[LLM] Removed key for {provider}")
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.get("/api/llm/providers/{provider}/models")
+async def api_llm_models(provider: str, refresh: int = 0):
+    try:
+        router = get_llm_router(load_config())
+        models = router.list_models(provider, refresh=bool(refresh))
+        return {"provider": provider, "models": models}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/api/llm/providers/{provider}/select")
+async def api_llm_select_models(provider: str, payload: Dict[str, Any]):
+    models = payload.get("models")
+    if models is None and payload.get("model"):
+        models = [payload["model"]]
+    if not isinstance(models, list):
+        raise HTTPException(status_code=400, detail="model or models list is required")
+    try:
+        router = get_llm_router(load_config())
+        return router.select_models(provider, models)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/api/llm/priority")
+async def api_llm_set_priority(payload: Dict[str, Any]):
+    prio = payload.get("priority")
+    if not isinstance(prio, list):
+        raise HTTPException(status_code=400, detail="priority list is required")
+    router = get_llm_router(load_config())
+    return {"priority": router.set_priority(prio)}
+
+@app.post("/api/llm/providers/{provider}/test")
+async def api_llm_test_provider(provider: str, payload: Dict[str, Any] = None):
+    payload = payload or {}
+    try:
+        router = get_llm_router(load_config())
+        return router.test_provider(
+            provider,
+            model=payload.get("model"),
+            prompt=payload.get("prompt"),
+            force=bool(payload.get("force", False)),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/api/llm/providers/{provider}/reset")
+async def api_llm_reset_provider(provider: str):
+    try:
+        router = get_llm_router(load_config())
+        return router.reset_provider(provider)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
 @app.get("/api/hardware")
 async def get_hardware():
     return {"hardware": detect_hardware()}
@@ -185,6 +304,37 @@ async def upload_custom_ost(
     
     tracks, _ = load_music_library(str(BASE_DIR / "music_library"))
     return {"success": True, "message": f"Added '{t_title}' to music library", "tracks": tracks}
+
+@app.get("/api/music/library")
+async def api_music_library(refresh: int = 0, include_github: int = 1):
+    tracks, _ = load_music_library(str(BASE_DIR / "music_library"))
+    local_tracks = [
+        {
+            **t,
+            "stream_url": f"/music/{t['file']}",
+            "source": "local",
+        }
+        for t in tracks
+    ]
+    remote_tracks = fetch_github_music_catalog(refresh=bool(refresh)) if include_github else []
+    return {"local_tracks": local_tracks, "github_tracks": remote_tracks}
+
+@app.post("/api/music/download")
+async def api_music_download(payload: Dict[str, Any]):
+    url = str(payload.get("url", "")).strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="url is required")
+    try:
+        track = download_remote_track(
+            url,
+            title=str(payload.get("title", "")),
+            artist=str(payload.get("artist", "GitHub Free Audio")),
+            moods=payload.get("moods"),
+            library_dir=str(BASE_DIR / "music_library"),
+        )
+        return {"success": True, "track": {**track, "stream_url": f"/music/{track['file']}", "source": "local"}}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to download track: {e}")
 
 @app.post("/api/captions/auto-detect")
 async def auto_detect_caption_emphasis(payload: Dict[str, Any]):
@@ -309,6 +459,11 @@ def run_pipeline_thread(payload: Dict[str, Any]):
         config["captions"]["bg_radius"] = int(payload.get("bg_radius", 14))
         config["captions"]["fade_duration"] = float(payload.get("fade_duration", 0.12))
         config["captions"]["auto_detect_emphasis"] = bool(payload.get("auto_detect_emphasis", True))
+
+        # Social Promos overlay customization
+        promo_payload = payload.get("promo_config")
+        if isinstance(promo_payload, dict):
+            config["promos"] = promo_payload
         
         # Aspect ratio customization (16:9, 1:1, 4:5, 2:3, 9:16)
         if "clip" not in config:
@@ -388,17 +543,19 @@ def run_pipeline_thread(payload: Dict[str, Any]):
         log_event(f"Starting pipeline for '{v_path.name}'...")
         
         cache_mgr = CacheManager(str(BASE_DIR / config.get("general", {}).get("cache_dir", "cache")))
+        t_hash = time.perf_counter()
         v_hash = compute_file_hash(str(v_path))
         cache_dir = cache_mgr.get_cache_dir(v_hash)
-        log_event(f"Video Hash: {v_hash[:16]} (Cache: {cache_dir.name})")
+        log_event(f"[TIMING] Hash: {time.perf_counter() - t_hash:.2f}s | Video Hash: {v_hash[:16]} (Cache: {cache_dir.name})")
         _check_cancelled()
         
         # 2. Transcription (15% - 30%)
         studio_state["stage"] = "Transcribing with GPU speech recognition"
         studio_state["progress"] = 20
         log_event("Transcribing speech with word-level timestamps...")
+        t_transcribe = time.perf_counter()
         transcript = transcribe_video(str(v_path), cache_dir, config)
-        log_event(f"Transcription ready ({len(transcript)} segments).")
+        log_event(f"[TIMING] Transcribe: {time.perf_counter() - t_transcribe:.2f}s ({len(transcript)} segments).")
         _check_cancelled()
         
         # 3. Audio Energy & Features (30% - 40%)
@@ -406,7 +563,9 @@ def run_pipeline_thread(payload: Dict[str, Any]):
         studio_state["progress"] = 35
         log_event("Analyzing RMS volume, speech tempo, and pitch variance...")
         wav_path = cache_dir / "audio_16k.wav"
+        t_audio_feat = time.perf_counter()
         features = compute_audio_features(str(wav_path), transcript, cache_dir)
+        log_event(f"[TIMING] Audio features: {time.perf_counter() - t_audio_feat:.2f}s")
         _check_cancelled()
         
         # Check if shuffle/new clips requested or previous clips exist
@@ -467,6 +626,7 @@ def run_pipeline_thread(payload: Dict[str, Any]):
         else:
             log_event("[openClip Standard] Scanning dialogue for curiosity hooks, comedy banter, and punchlines...")
         
+        t_select = time.perf_counter()
         ranked_clips = select_and_rank_clips(
             transcript,
             features,
@@ -474,6 +634,7 @@ def run_pipeline_thread(payload: Dict[str, Any]):
             cache_dir,
             excluded_intervals=excluded_intervals if is_shuffle else None
         )
+        log_event(f"[TIMING] Selection: {time.perf_counter() - t_select:.2f}s ({len(ranked_clips)} clips)")
         studio_state["candidates"] = [
             {
                 "index": i + 1,

@@ -84,3 +84,29 @@ performance:
   render_hardware: auto
   cpu_threads: 4
   render_workers: 2
+llm:
+  enabled: false
+  priority:
+  - gemini
+  - groq
+  - openrouter
+  providers:
+    gemini:
+      model: null
+      rpm: 10
+      tpm: null
+    groq:
+      model: null
+      rpm: 20
+      tpm: null
+    openrouter:
+      model: null
+      rpm: 10
+      tpm: null
+  cold_after_failures: 3
+  cold_after_429: 2
+  cooldown_steps_sec:
+  - 60
+  - 300
+  - 900
+  - 1800

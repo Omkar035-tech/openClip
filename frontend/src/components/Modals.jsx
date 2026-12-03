@@ -20,7 +20,14 @@ import {
   Shuffle,
   Play,
   Pause,
-  RotateCcw
+  RotateCcw,
+  Eye,
+  EyeOff,
+  RefreshCw,
+  ArrowUp,
+  ArrowDown,
+  Trash2,
+  ShieldAlert
 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 
@@ -811,27 +818,175 @@ export function YouTubeModal({ open, onClose, clip }) {
 }
 
 // 5. Settings Slide-Over Sidebar
+const PROVIDER_META = {
+  gemini: { title: "Google Gemini", placeholder: "AIza..." },
+  groq: { title: "GroqCloud", placeholder: "gsk_..." },
+  openrouter: { title: "OpenRouter", placeholder: "sk-or-v1-..." },
+}
+
+function HealthBadge({ info }) {
+  const state = info?.state || "DISABLED"
+  const coldSec = info?.cold_remaining_sec || 0
+  if (state === "HEALTHY") {
+    return <span className="text-[9px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400">HEALTHY</span>
+  }
+  if (state === "DEGRADED") {
+    return <span className="text-[9px] font-mono px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400">DEGRADED</span>
+  }
+  if (state === "COLD" || state === "HALF-OPEN") {
+    return <span className="text-[9px] font-mono px-2 py-0.5 rounded-full bg-zinc-500/20 text-zinc-300">{state}{coldSec > 0 ? ` (${coldSec}s)` : ""}</span>
+  }
+  return <span className="text-[9px] font-mono px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-400">DISABLED</span>
+}
+
 export function SettingsSidebar({ open, onClose, engineArch, setEngineArch }) {
-  const [groqKey, setGroqKey] = React.useState(localStorage.getItem('openclip_groq_api_key') || "")
-  const [groqModel, setGroqModel] = React.useState(localStorage.getItem('openclip_groq_model') || "llama-3.3-70b-versatile")
   const [whisperHw, setWhisperHw] = React.useState("auto")
   const [renderHw, setRenderHw] = React.useState("auto")
 
-  const handleSave = () => {
-    localStorage.setItem('openclip_groq_api_key', groqKey)
-    localStorage.setItem('openclip_groq_model', groqModel)
-    onClose()
+  const [priority, setPriority] = React.useState(["gemini", "groq", "openrouter"])
+  const [providers, setProviders] = React.useState({})
+  const [modelsByProv, setModelsByProv] = React.useState({})
+  const [keyInputs, setKeyInputs] = React.useState({ gemini: "", groq: "", openrouter: "" })
+  const [showKey, setShowKey] = React.useState({ gemini: false, groq: false, openrouter: false })
+  const [busyProv, setBusyProv] = React.useState({})
+
+  // Test Area state
+  const [testProv, setTestProv] = React.useState("gemini")
+  const [testModel, setTestModel] = React.useState("")
+  const [testPrompt, setTestPrompt] = React.useState("")
+  const [testForce, setTestForce] = React.useState(false)
+  const [testResults, setTestResults] = React.useState([])
+  const [testing, setTesting] = React.useState(false)
+
+  const fetchProviders = React.useCallback(async () => {
+    try {
+      const res = await fetch("/api/llm/providers")
+      if (!res.ok) return
+      const data = await res.json()
+      if (Array.isArray(data.priority)) setPriority(data.priority)
+      if (data.providers) setProviders(data.providers)
+    } catch { /* ignore */ }
+  }, [])
+
+  const fetchModels = React.useCallback(async (p, refresh = false) => {
+    try {
+      const res = await fetch(`/api/llm/providers/${p}/models?refresh=${refresh ? 1 : 0}`)
+      if (!res.ok) return
+      const data = await res.json()
+      setModelsByProv((prev) => ({ ...prev, [p]: data.models || [] }))
+    } catch { /* ignore */ }
+  }, [])
+
+  React.useEffect(() => {
+    if (!open) return
+    fetchProviders()
+    ;["gemini", "groq", "openrouter"].forEach((p) => fetchModels(p, false))
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch("/api/llm/health")
+        if (!res.ok) return
+        const data = await res.json()
+        if (data.providers) setProviders(data.providers)
+      } catch { /* ignore */ }
+    }, 12000)
+    return () => clearInterval(timer)
+  }, [open, fetchProviders, fetchModels])
+
+  const handleSaveKey = async (p) => {
+    const val = (keyInputs[p] || "").trim()
+    if (!val) return
+    setBusyProv((prev) => ({ ...prev, [p]: true }))
+    try {
+      const res = await fetch(`/api/llm/providers/${p}/key`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: val }),
+      })
+      const data = await res.json()
+      if (res.ok) {
+        setKeyInputs((prev) => ({ ...prev, [p]: "" }))
+        setShowKey((prev) => ({ ...prev, [p]: false }))
+        if (data.models) setModelsByProv((prev) => ({ ...prev, [p]: data.models }))
+        if (data.health) setProviders((prev) => ({ ...prev, [p]: data.health }))
+      }
+    } finally {
+      setBusyProv((prev) => ({ ...prev, [p]: false }))
+    }
+  }
+
+  const handleRemoveKey = async (p) => {
+    setBusyProv((prev) => ({ ...prev, [p]: true }))
+    try {
+      const res = await fetch(`/api/llm/providers/${p}/key`, { method: "DELETE" })
+      const data = await res.json()
+      if (res.ok && data.health) {
+        setProviders((prev) => ({ ...prev, [p]: data.health }))
+      }
+    } finally {
+      setBusyProv((prev) => ({ ...prev, [p]: false }))
+    }
+  }
+
+  const handleSelectModel = async (p, modelId) => {
+    await fetch(`/api/llm/providers/${p}/select`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: modelId }),
+    })
+    fetchProviders()
+  }
+
+  const movePriority = async (idx, dir) => {
+    const nextIdx = idx + dir
+    if (nextIdx < 0 || nextIdx >= priority.length) return
+    const next = [...priority]
+    ;[next[idx], next[nextIdx]] = [next[nextIdx], next[idx]]
+    setPriority(next)
+    await fetch("/api/llm/priority", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ priority: next }),
+    })
+  }
+
+  const handleResetCold = async (p) => {
+    const res = await fetch(`/api/llm/providers/${p}/reset`, { method: "POST" })
+    if (res.ok) fetchProviders()
+  }
+
+  const runTest = async (targetProvs) => {
+    setTesting(true)
+    try {
+      const results = []
+      for (const p of targetProvs) {
+        const res = await fetch(`/api/llm/providers/${p}/test`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: p === testProv && testModel ? testModel : undefined,
+            prompt: testPrompt.trim() || undefined,
+            force: testForce,
+          }),
+        })
+        const data = await res.json()
+        results.push(data)
+      }
+      setTestResults(results)
+      fetchProviders()
+    } finally {
+      setTesting(false)
+    }
   }
 
   if (!open) return null
 
   return (
-    <div className="fixed inset-y-0 right-0 max-w-sm w-full bg-[var(--color-sidebar)] border-l border-[var(--color-line)] shadow-2xl z-50 flex flex-col justify-between animate-in slide-in-from-right duration-200">
+    <div className="fixed inset-y-0 right-0 max-w-md w-full bg-[var(--color-sidebar)] border-l border-[var(--color-line)] shadow-2xl z-50 flex flex-col justify-between animate-in slide-in-from-right duration-200">
       <div className="p-5 space-y-5 overflow-y-auto custom-scrollbar">
         <div className="flex items-center justify-between border-b border-[var(--color-line)] pb-3">
           <div className="flex items-center gap-2">
             <SettingsIcon className="w-5 h-5 text-[var(--color-accent)]" />
-            <h2 className="text-sm font-bold text-[var(--color-text)]">Studio & Hardware Settings</h2>
+            <h2 className="text-sm font-bold text-[var(--color-text)]">Studio & AI Provider Settings</h2>
           </div>
           <Button variant="ghost" size="icon" onClick={onClose} className="h-7 w-7 rounded-lg">
             <X className="w-4 h-4" />
@@ -858,7 +1013,7 @@ export function SettingsSidebar({ open, onClose, engineArch, setEngineArch }) {
                 <span className="font-bold text-[var(--color-text)]">1.0 Standard</span>
                 <input type="radio" checked={engineArch === 'openclip_standard'} readOnly className="accent-[var(--color-accent)]" />
               </div>
-              <p className="text-[9px] text-[var(--color-muted)]">Acoustic RMS + local heuristic.</p>
+              <p className="text-[9px] text-[var(--color-muted)]">Acoustic RMS + local heuristic (default).</p>
             </label>
 
             <label
@@ -868,33 +1023,176 @@ export function SettingsSidebar({ open, onClose, engineArch, setEngineArch }) {
               }`}
             >
               <div className="flex items-center justify-between mb-1">
-                <span className="font-bold text-[var(--color-accent)]">2.0 Beta</span>
+                <span className="font-bold text-[var(--color-accent)]">2.0 AI Routing</span>
                 <input type="radio" checked={engineArch === 'wayin_2_0'} readOnly className="accent-[var(--color-accent)]" />
               </div>
-              <p className="text-[9px] text-[var(--color-muted)]">Groq LPU + 62-tag virality.</p>
+              <p className="text-[9px] text-[var(--color-muted)]">Multi-provider AI + local fallback.</p>
             </label>
           </div>
+        </div>
 
-          {engineArch === 'wayin_2_0' && (
-            <div className="space-y-2.5 pt-2 border-t border-[var(--color-line)] text-xs">
-              <div>
-                <label className="text-[11px] text-[var(--color-muted)] block mb-1">GroqCloud Model</label>
-                <Select value={groqModel} onChange={(e) => setGroqModel(e.target.value)} className="h-8 text-xs font-mono">
-                  <option value="llama-3.3-70b-versatile">Llama 3.3 70B Versatile (280 T/s)</option>
-                  <option value="llama-3.1-8b-instant">Llama 3.1 8B Instant (560 T/s)</option>
-                </Select>
-              </div>
+        {/* AI Providers */}
+        <div className="space-y-3 pt-3 border-t border-[var(--color-line)] text-xs">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-bold text-[var(--color-accent)] uppercase tracking-wider">AI Providers</h3>
+            <span className="text-[9px] text-[var(--color-muted)]">Priority &amp; Failover</span>
+          </div>
 
-              <div>
-                <label className="text-[11px] text-[var(--color-muted)] block mb-1">Groq API Key</label>
-                <Input
-                  type="password"
-                  value={groqKey}
-                  onChange={(e) => setGroqKey(e.target.value)}
-                  placeholder="gsk_..."
-                  className="h-8 text-xs font-mono"
-                />
-              </div>
+          <p className="text-[10px] text-[var(--color-muted)] flex items-start gap-1.5 bg-[var(--color-card)] p-2 rounded-lg border border-[var(--color-line)]">
+            <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+            <span>Transcript text is sent to the selected third-party provider, and free tiers may use inputs for training.</span>
+          </p>
+
+          <div className="space-y-2.5">
+            {priority.map((p, idx) => {
+              const meta = PROVIDER_META[p] || { title: p, placeholder: "..." }
+              const info = providers[p] || {}
+              const models = modelsByProv[p] || []
+              const selectedModel = (info.selected_models && info.selected_models[0]) || ""
+              const isBusy = !!busyProv[p]
+              return (
+                <div key={p} className="p-3 rounded-xl border border-[var(--color-line)] bg-[var(--color-card)] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[10px] font-mono text-[var(--color-muted)]">#{idx + 1}</span>
+                      <span className="font-bold text-[var(--color-text)]">{meta.title}</span>
+                      <HealthBadge info={info} />
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {(info.state === "COLD" || info.state === "HALF-OPEN") && (
+                        <Button variant="ghost" size="sm" onClick={() => handleResetCold(p)} className="h-6 px-1.5 text-[10px]">
+                          Reset
+                        </Button>
+                      )}
+                      <Button variant="ghost" size="icon" disabled={idx === 0} onClick={() => movePriority(idx, -1)} className="h-6 w-6">
+                        <ArrowUp className="w-3 h-3" />
+                      </Button>
+                      <Button variant="ghost" size="icon" disabled={idx === priority.length - 1} onClick={() => movePriority(idx, 1)} className="h-6 w-6">
+                        <ArrowDown className="w-3 h-3" />
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Key Input */}
+                  <div className="flex items-center gap-1.5">
+                    <div className="relative flex-1">
+                      <Input
+                        type={showKey[p] ? "text" : "password"}
+                        value={keyInputs[p] || ""}
+                        onChange={(e) => setKeyInputs((prev) => ({ ...prev, [p]: e.target.value }))}
+                        placeholder={info.configured ? `Key saved ${info.key_masked}` : meta.placeholder}
+                        className="h-7 text-[11px] font-mono pr-7"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowKey((prev) => ({ ...prev, [p]: !prev[p] }))}
+                        className="absolute right-2 top-1.5 text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                      >
+                        {showKey[p] ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                    <Button size="sm" disabled={isBusy || !(keyInputs[p] || "").trim()} onClick={() => handleSaveKey(p)} className="h-7 px-2.5 text-[11px]">
+                      {isBusy ? "..." : "Save"}
+                    </Button>
+                    {info.configured && (
+                      <Button variant="ghost" size="icon" disabled={isBusy} onClick={() => handleRemoveKey(p)} title="Remove key" className="h-7 w-7 text-rose-400">
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </Button>
+                    )}
+                  </div>
+
+                  {/* Status line */}
+                  <div className="text-[10px] text-[var(--color-muted)] flex items-center justify-between gap-2">
+                    <span>
+                      {info.configured ? `Key saved ${info.key_masked}` : "No key saved"}
+                      {info.p50_latency_ms ? ` · p50 ${info.p50_latency_ms}ms` : ""}
+                      {info.rolling_success_rate != null ? ` · ${(info.rolling_success_rate * 100).toFixed(0)}% ok` : ""}
+                    </span>
+                    {info.last_error && info.configured && (
+                      <span className="text-rose-400 truncate max-w-[160px]" title={info.last_error}>{info.last_error}</span>
+                    )}
+                  </div>
+
+                  {/* Model Dropdown + Refresh */}
+                  {info.configured && (
+                    <div className="flex items-center gap-1.5 pt-1">
+                      <Select
+                        value={selectedModel || (models[0]?.id || "")}
+                        onChange={(e) => handleSelectModel(p, e.target.value)}
+                        className="h-7 text-[11px] font-mono flex-1"
+                      >
+                        {models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.id}{m.is_free ? " [FREE]" : ""}{m.supports_json ? " [JSON]" : ""}
+                          </option>
+                        ))}
+                      </Select>
+                      <Button variant="ghost" size="icon" onClick={() => fetchModels(p, true)} title="Refresh models" className="h-7 w-7">
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+
+        {/* Test Area */}
+        <div className="space-y-2.5 pt-3 border-t border-[var(--color-line)] text-xs">
+          <h3 className="text-xs font-bold text-[var(--color-accent)] uppercase tracking-wider">Provider Test Area</h3>
+          <div className="grid grid-cols-2 gap-1.5">
+            <Select value={testProv} onChange={(e) => { setTestProv(e.target.value); setTestModel("") }} className="h-7 text-[11px]">
+              {priority.map((p) => (
+                <option key={p} value={p}>{PROVIDER_META[p]?.title || p}</option>
+              ))}
+            </Select>
+            <Select value={testModel} onChange={(e) => setTestModel(e.target.value)} className="h-7 text-[11px] font-mono">
+              <option value="">Selected default</option>
+              {(modelsByProv[testProv] || []).map((m) => (
+                <option key={m.id} value={m.id}>{m.id}</option>
+              ))}
+            </Select>
+          </div>
+          <Input
+            value={testPrompt}
+            onChange={(e) => setTestPrompt(e.target.value)}
+            placeholder='Default: Return {"ok": true, "n": 3}'
+            className="h-7 text-[11px] font-mono"
+          />
+          <div className="flex items-center justify-between gap-2">
+            <label className="flex items-center gap-1.5 text-[10px] text-[var(--color-muted)] cursor-pointer">
+              <input type="checkbox" checked={testForce} onChange={(e) => setTestForce(e.target.checked)} />
+              Force (bypass COLD)
+            </label>
+            <div className="flex items-center gap-1.5">
+              <Button size="sm" disabled={testing} onClick={() => runTest([testProv])} className="h-7 px-2.5 text-[11px]">
+                {testing ? "Testing..." : "Test"}
+              </Button>
+              <Button variant="outline" size="sm" disabled={testing} onClick={() => runTest(priority)} className="h-7 px-2.5 text-[11px]">
+                Test all
+              </Button>
+            </div>
+          </div>
+
+          {testResults.length > 0 && (
+            <div className="space-y-1.5">
+              {testResults.map((r, i) => (
+                <div key={i} className="p-2 rounded-lg border border-[var(--color-line)] bg-[var(--color-card)] text-[10px] space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[var(--color-text)]">{r.provider} / {r.model || "default"}</span>
+                    <span className={`px-1.5 py-0.5 rounded font-mono ${r.ok ? "bg-emerald-500/15 text-emerald-400" : "bg-rose-500/15 text-rose-400"}`}>
+                      {r.status}{r.forced ? " (forced)" : ""}
+                    </span>
+                  </div>
+                  <div className="text-[var(--color-muted)]">
+                    {r.latency_ms ? `${r.latency_ms}ms` : "0ms"}
+                    {r.usage?.total_tokens ? ` · ${r.usage.total_tokens} tok` : ""}
+                  </div>
+                  {r.raw_text && <pre className="text-[9px] font-mono bg-black/20 p-1.5 rounded overflow-x-auto">{r.raw_text.slice(0, 180)}</pre>}
+                  {r.error && <div className="text-rose-400 break-words">{r.error}</div>}
+                </div>
+              ))}
             </div>
           )}
         </div>
@@ -902,7 +1200,7 @@ export function SettingsSidebar({ open, onClose, engineArch, setEngineArch }) {
         {/* Hardware Settings */}
         <div className="space-y-3 pt-3 border-t border-[var(--color-line)] text-xs">
           <div className="flex items-center justify-between">
-            <h3 className="text-xs font-bold text-[var(--color-accent)] uppercase tracking-wider">Hardware & Performance</h3>
+            <h3 className="text-xs font-bold text-[var(--color-accent)] uppercase tracking-wider">Hardware &amp; Performance</h3>
             <span className="text-[9px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400">
               GPU / CUDA
             </span>
@@ -929,8 +1227,8 @@ export function SettingsSidebar({ open, onClose, engineArch, setEngineArch }) {
       </div>
 
       <div className="p-4 border-t border-[var(--color-line)] bg-[var(--color-card)] flex items-center justify-between">
-        <span className="text-[10px] text-[var(--color-muted)]">Settings auto-saved</span>
-        <Button size="sm" onClick={handleSave} className="h-8 px-4 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 text-white text-xs font-bold">
+        <span className="text-[10px] text-[var(--color-muted)]">Keys saved to backend .env</span>
+        <Button size="sm" onClick={onClose} className="h-8 px-4 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 text-white text-xs font-bold">
           Done
         </Button>
       </div>

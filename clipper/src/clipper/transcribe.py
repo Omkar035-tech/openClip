@@ -40,27 +40,35 @@ def transcribe_video(video_path: str, cache_dir: Path, config: Dict[str, Any]) -
     Caches results in cache_dir / transcript.json.
     """
     transcript_file = cache_dir / "transcript.json"
-    if transcript_file.exists():
-        print(f"Loaded cached transcript from {transcript_file}")
-        with open(transcript_file, "r", encoding="utf-8") as f:
-            return json.load(f)
-            
-    wav_path = cache_dir / "audio_16k.wav"
-    print(f"Extracting 16kHz audio from {video_path}...")
-    extract_audio(video_path, str(wav_path))
-    
-    # User knobs from config
     hw_pref = config.get("performance", {}).get("whisper_hardware", "auto")
     cpu_threads = int(config.get("performance", {}).get("cpu_threads", 4))
-    
     trans_dev = get_transcribe_device(hw_pref, cpu_threads=cpu_threads)
     backend = trans_dev["backend"]
     device = trans_dev["device"]
     compute_type = trans_dev["compute_type"]
     threads = trans_dev["threads"]
-    
     model_name = config.get("models", {}).get("whisper_model", "mlx-community/whisper-large-v3-turbo")
     fallback_model = config.get("models", {}).get("fallback_whisper_model", "base.en")
+    cuda_model = config.get("models", {}).get("whisper_model_cuda", fallback_model)
+    vad_filter = bool(config.get("models", {}).get("vad_filter", True))
+    active_model = model_name if (backend == "mlx" and sys.platform == "darwin") else cuda_model
+
+    safe_model_key = "".join(c if (c.isalnum() or c in "._-") else "_" for c in active_model)
+    model_transcript_file = cache_dir / f"transcript_{safe_model_key}.json"
+
+    load_path = model_transcript_file if model_transcript_file.exists() else (transcript_file if (active_model == "base.en" and transcript_file.exists()) else None)
+    if load_path is not None:
+        t_cache = time.perf_counter()
+        with open(load_path, "r", encoding="utf-8") as f:
+            cached = json.load(f)
+        print(f"[TIMING] Transcribe (cached): {time.perf_counter() - t_cache:.2f}s | target_device={device}/{compute_type}, model={active_model}, cache={load_path.name}")
+        return cached
+            
+    wav_path = cache_dir / "audio_16k.wav"
+    t_wav = time.perf_counter()
+    print(f"Extracting 16kHz audio from {video_path}...")
+    extract_audio(video_path, str(wav_path))
+    print(f"[TIMING] Audio extract (16kHz WAV): {time.perf_counter() - t_wav:.2f}s")
     
     results = None
     
@@ -102,8 +110,8 @@ def transcribe_video(video_path: str, cache_dir: Path, config: Dict[str, Any]) -
             
     # 2. Faster-Whisper (CUDA on NVIDIA or CPU multi-threading)
     if results is None:
-        target_model = fallback_model
-        print(f"Running faster-whisper [{device.upper()} / {compute_type}, threads: {threads}] ({target_model})...")
+        target_model = cuda_model
+        print(f"Running faster-whisper [{device.upper()} / {compute_type}, threads: {threads}, vad: {vad_filter}] ({target_model})...")
         t0 = time.time()
         
         try:
@@ -117,7 +125,7 @@ def transcribe_video(video_path: str, cache_dir: Path, config: Dict[str, Any]) -
         segments_gen, _ = model.transcribe(
             str(wav_path),
             word_timestamps=True,
-            vad_filter=True,
+            vad_filter=vad_filter,
             vad_parameters=dict(min_silence_duration_ms=400),
             beam_size=1,
             condition_on_previous_text=False
@@ -143,8 +151,11 @@ def transcribe_video(video_path: str, cache_dir: Path, config: Dict[str, Any]) -
             })
         print(f"faster-whisper completed in {time.time()-t0:.1f}s ({len(results)} segments on {device})")
         
-    # Cache transcript
-    with open(transcript_file, "w", encoding="utf-8") as f:
+    # Cache transcript under model-specific key (and default transcript.json for base.en)
+    with open(model_transcript_file, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)
+    if active_model == "base.en":
+        with open(transcript_file, "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=2)
         
     return results

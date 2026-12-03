@@ -10,6 +10,8 @@ import {
   YouTubeModal, 
   SettingsSidebar 
 } from "@/components/Modals"
+import { PromoPlaygroundModal, DEFAULT_PROMO_CONFIG } from "@/components/PromoPlaygroundModal"
+import { loadPromoConfigFromIDB, savePromoConfigToIDB } from "@/lib/promoStorage"
 
 export default function App() {
   // Theme state
@@ -42,6 +44,7 @@ export default function App() {
   const [manualGameBox, setManualGameBox] = React.useState([380, 0, 1540, 1080])
 
   // Caption Styling State
+  const [availableFonts, setAvailableFonts] = React.useState([])
   const [fontFamily, setFontFamily] = React.useState('Montserrat')
   const [fontSize, setFontSize] = React.useState(68)
   const [primaryColor, setPrimaryColor] = React.useState('#FFFFFF')
@@ -61,6 +64,35 @@ export default function App() {
   const [fxProgress, setFxProgress] = React.useState(true)
   const [fxZoom, setFxZoom] = React.useState(true)
 
+  // Social Promos Overlay State (persisted to IndexedDB)
+  const [promoConfig, setPromoConfigState] = React.useState(DEFAULT_PROMO_CONFIG)
+  const promoHydratedRef = React.useRef(false)
+
+  React.useEffect(() => {
+    let active = true
+    loadPromoConfigFromIDB(DEFAULT_PROMO_CONFIG).then((loaded) => {
+      if (active) {
+        setPromoConfigState(loaded)
+        promoHydratedRef.current = true
+      }
+    })
+    return () => { active = false }
+  }, [])
+
+  const setPromoConfig = React.useCallback((updater) => {
+    setPromoConfigState((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater
+      if (promoHydratedRef.current) {
+        savePromoConfigToIDB(next)
+      } else {
+        // Even if edited before hydration settles, mark hydrated and persist user edit
+        promoHydratedRef.current = true
+        savePromoConfigToIDB(next)
+      }
+      return next
+    })
+  }, [])
+
   // Engine Pipeline & Generation State
   const [generationState, setGenerationState] = React.useState({
     status: 'idle',
@@ -78,6 +110,7 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = React.useState(false)
   const [isNewProjectOpen, setIsNewProjectOpen] = React.useState(false)
   const [isCaptionPlaygroundOpen, setIsCaptionPlaygroundOpen] = React.useState(false)
+  const [isPromoPlaygroundOpen, setIsPromoPlaygroundOpen] = React.useState(false)
   const [isLocalVideosOpen, setIsLocalVideosOpen] = React.useState(false)
   const [isYouTubeOpen, setIsYouTubeOpen] = React.useState(false)
 
@@ -119,16 +152,25 @@ export default function App() {
       // 1. Fetch saved config
       const resConfig = await fetch('/api/config')
       const configData = await resConfig.json()
+      const serverFonts = Array.isArray(configData?.fonts) ? configData.fonts : []
+      if (serverFonts.length > 0) {
+        setAvailableFonts(serverFonts)
+        // Dynamically register @font-face for every font in clipper/fonts/
+        let styleEl = document.getElementById('openclip-dynamic-fonts')
+        if (!styleEl) {
+          styleEl = document.createElement('style')
+          styleEl.id = 'openclip-dynamic-fonts'
+          document.head.appendChild(styleEl)
+        }
+        styleEl.textContent = serverFonts.map((f) => {
+          const fam = f.replace(/\.(ttf|otf)$/i, '').replace(/-(Regular|Bold|ExtraBold)$/i, '').replace(/([a-z])([A-Z])/g, '$1 $2')
+          return `@font-face { font-family: '${fam}'; src: url('/fonts/${f}'); font-display: swap; }\n@font-face { font-family: '${f}'; src: url('/fonts/${f}'); font-display: swap; }`
+        }).join('\n')
+      }
       const captionsCfg = configData?.config?.captions
       if (captionsCfg) {
         if (captionsCfg.font_file) {
-          // Normalize font_file (e.g. "Montserrat-ExtraBold.ttf" -> "Montserrat")
-          let ff = captionsCfg.font_file
-          if (ff.includes("Montserrat")) ff = "Montserrat"
-          else if (ff.includes("Anton")) ff = "Anton"
-          else if (ff.includes("Bebas")) ff = "Bebas Neue"
-          else if (ff.includes("Poppins")) ff = "Poppins"
-          else if (ff.includes("Inter")) ff = "Inter"
+          const ff = captionsCfg.font_file.replace(/\.(ttf|otf)$/i, '').replace(/-(Regular|Bold|ExtraBold)$/i, '').replace(/([a-z])([A-Z])/g, '$1 $2')
           setFontFamily(ff)
         }
         if (captionsCfg.font_size) setFontSize(Number(captionsCfg.font_size))
@@ -212,9 +254,13 @@ export default function App() {
       'Anton': 'Anton-Regular.ttf',
       'Bebas Neue': 'BebasNeue-Regular.ttf',
       'Poppins': 'Poppins-ExtraBold.ttf',
-      'Inter': 'Inter-Bold.ttf'
+      'Inter': 'Inter-Bold.ttf',
     }
-    const resolvedFontFile = fontMapping[fontFamily] || (fontFamily.endsWith('.ttf') ? fontFamily : 'Montserrat-ExtraBold.ttf')
+    const matchedServerFont = availableFonts.find((f) => {
+      const fam = f.replace(/\.(ttf|otf)$/i, '').replace(/-(Regular|Bold|ExtraBold)$/i, '').replace(/([a-z])([A-Z])/g, '$1 $2')
+      return f === fontFamily || fam === fontFamily
+    })
+    const resolvedFontFile = matchedServerFont || fontMapping[fontFamily] || (fontFamily.endsWith('.ttf') ? fontFamily : 'Montserrat-ExtraBold.ttf')
 
     const payload = {
       video_path: videoPath,
@@ -244,7 +290,8 @@ export default function App() {
       music_level_db: musicLevel,
       effects_flash: fxFlash,
       effects_progress: fxProgress,
-      hook_zoom: fxZoom ? 1.12 : 1.0
+      hook_zoom: fxZoom ? 1.12 : 1.0,
+      promo_config: promoConfig
     }
 
     try {
@@ -361,6 +408,7 @@ export default function App() {
             setManualCamBox={setManualCamBox}
             manualGameBox={manualGameBox}
             setManualGameBox={setManualGameBox}
+            availableFonts={availableFonts}
             fontFamily={fontFamily}
             setFontFamily={setFontFamily}
             fontSize={fontSize}
@@ -397,6 +445,9 @@ export default function App() {
             onStopClipping={stopClipping}
             generationState={generationState}
             onOpenCaptionPlayground={() => setIsCaptionPlaygroundOpen(true)}
+            promoConfig={promoConfig}
+            setPromoConfig={setPromoConfig}
+            onOpenPromoPlayground={() => setIsPromoPlaygroundOpen(true)}
             onOpenOstModal={() => alert("Background OST selection ready.")}
             onOpenYouTubeModal={() => setIsYouTubeOpen(true)}
             galleryProjects={galleryProjects}
@@ -496,6 +547,15 @@ export default function App() {
         open={isYouTubeOpen}
         onClose={() => setIsYouTubeOpen(false)}
         clip={activeClip}
+      />
+
+      <PromoPlaygroundModal
+        open={isPromoPlaygroundOpen}
+        onClose={() => setIsPromoPlaygroundOpen(false)}
+        promoConfig={promoConfig}
+        onApplyPromoConfig={setPromoConfig}
+        aspectRatio={aspectRatio}
+        availableFonts={availableFonts}
       />
     </div>
   )

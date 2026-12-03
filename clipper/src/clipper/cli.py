@@ -46,9 +46,10 @@ def run(
     # Cache setup
     from .cache import compute_file_hash, CacheManager
     cache_mgr = CacheManager(config.get("general", {}).get("cache_dir", "cache"))
+    t_hash = time.perf_counter()
     video_hash = compute_file_hash(str(video_path))
     cache_dir = cache_mgr.get_cache_dir(video_hash)
-    console.print(f"[green]Video Hash:[/] {video_hash[:16]} (Cache: {cache_dir})")
+    console.print(f"[green]Video Hash:[/] {video_hash[:16]} in {time.perf_counter()-t_hash:.2f}s (Cache: {cache_dir})")
     
     # 1. Transcribe (Stage 1)
     from .transcribe import transcribe_video

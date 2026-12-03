@@ -1,7 +1,7 @@
 import os
 import sys
 from pathlib import Path
-from typing import Dict, List, Any, Tuple
+from typing import Dict, List, Any, Tuple, Optional
 from PIL import Image, ImageDraw, ImageFont
 
 # Initialize better-profanity censor
@@ -211,23 +211,54 @@ class CaptionRenderer:
         self.style = style_cfg or {}
         self.font_sizes = [84, 76, 68, 60, 52, 44]
         self.fonts = {s: ImageFont.truetype(font_path, s) for s in self.font_sizes}
-        
-    def render(self, img_w: int, img_h: int, cur_time: float, phrases: List[Dict[str, Any]]) -> Image.Image:
-        overlay = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
-        
+        self._strip_cache: Dict[Tuple[int, int, int], Optional[Tuple[Image.Image, Tuple[int, int, int, int]]]] = {}
+
+    def render_strip(
+        self,
+        img_w: int,
+        img_h: int,
+        cur_time: float,
+        phrases: List[Dict[str, Any]]
+    ) -> Optional[Tuple[Image.Image, Tuple[int, int, int, int]]]:
+        """
+        Renders and caches the cropped RGBA caption strip and its (bx1, by1, bx2, by2)
+        paste box on (img_w, img_h), keyed by (phrase_idx, active_word_idx, quantized_alpha).
+        """
+        phrase_idx = -1
         active_phrase = None
-        for p in phrases:
+        for idx, p in enumerate(phrases):
             if p["start"] <= cur_time <= p["end"]:
+                phrase_idx = idx
                 active_phrase = p
                 break
-                
+
         if not active_phrase:
-            return overlay
-            
+            return None
+
         words = active_phrase["words"]
+        active_word_idx = -1
+        for w_idx, w_meta in enumerate(words):
+            if w_meta["start"] <= cur_time <= w_meta["end"] + 0.08:
+                active_word_idx = w_idx
+                break
+
+        # Fade In / Fade Out Alpha calculation (quantized for cache hits)
+        fade_dur = float(self.style.get("fade_duration", 0.12))
+        alpha_mult = 1.0
+        if fade_dur > 0:
+            f_in = min(1.0, max(0.0, (cur_time - active_phrase["start"]) / fade_dur))
+            f_out = min(1.0, max(0.0, (active_phrase["end"] - cur_time) / fade_dur))
+            alpha_mult = min(f_in, f_out)
+        quantized_alpha = int(round(alpha_mult * 10))
+
+        cache_key = (phrase_idx, active_word_idx, quantized_alpha)
+        if cache_key in self._strip_cache:
+            return self._strip_cache[cache_key]
+
+        effective_alpha = quantized_alpha / 10.0
         max_safe_w = int(self.style.get("max_safe_width", 920))
         base_font_size = int(self.style.get("font_size", 68))
-        
+
         # Pick best font matching requested size or scaling down if phrase is long
         chosen_font = self.fonts.get(base_font_size)
         if not chosen_font:
@@ -235,45 +266,36 @@ class CaptionRenderer:
                 chosen_font = ImageFont.truetype(self.font_path, base_font_size)
             except Exception:
                 chosen_font = self.fonts[68]
-                
-        # Fade In / Fade Out Alpha calculation
-        fade_dur = float(self.style.get("fade_duration", 0.12))
-        alpha_mult = 1.0
-        if fade_dur > 0:
-            f_in = min(1.0, max(0.0, (cur_time - active_phrase["start"]) / fade_dur))
-            f_out = min(1.0, max(0.0, (active_phrase["end"] - cur_time) / fade_dur))
-            alpha_mult = min(f_in, f_out)
-            
+
         # Parse Colors
-        primary_col = hex_to_rgba(self.style.get("primary_color", "#FFFFFF"), int(255 * alpha_mult))
-        active_col = hex_to_rgba(self.style.get("active_color", "#FFD400"), int(255 * alpha_mult))
-        emphasis_col = hex_to_rgba(self.style.get("emphasis_color", self.style.get("active_color", "#FFD400")), int(255 * alpha_mult))
-        stroke_col = hex_to_rgba(self.style.get("stroke_color", "#000000"), int(255 * alpha_mult))
+        primary_col = hex_to_rgba(self.style.get("primary_color", "#FFFFFF"), int(255 * effective_alpha))
+        active_col = hex_to_rgba(self.style.get("active_color", "#FFD400"), int(255 * effective_alpha))
+        emphasis_col = hex_to_rgba(self.style.get("emphasis_color", self.style.get("active_color", "#FFD400")), int(255 * effective_alpha))
+        stroke_col = hex_to_rgba(self.style.get("stroke_color", "#000000"), int(255 * effective_alpha))
         stroke_w = int(self.style.get("stroke_width", 7))
         rotation_angle = float(self.style.get("rotation_angle", 0.0))
         random_flip = bool(self.style.get("random_flip", False))
         if random_flip and abs(rotation_angle) > 0.05:
-            # Alternates or pseudorandomly flips angle sign per phrase based on start time / index
             phrase_seed = int(active_phrase["start"] * 100)
             if (phrase_seed % 2) == 1:
                 rotation_angle = -rotation_angle
-        
+
         bg_mode = self.style.get("bg_mode", "none")
         if self.style.get("box_enabled", False) and bg_mode == "none":
             bg_mode = "phrase"
-            
-        bg_col = hex_to_rgba(self.style.get("bg_color", "rgba(0,0,0,0.65)"), int(200 * alpha_mult))
+
+        bg_col = hex_to_rgba(self.style.get("bg_color", "rgba(0,0,0,0.65)"), int(200 * effective_alpha))
         bg_radius = int(self.style.get("bg_radius", 14))
         pad_x, pad_y = self.style.get("bg_padding", [18, 10])
-        
+
         space_w = chosen_font.getbbox(" ")[2] - chosen_font.getbbox(" ")[0]
         word_boxes = []
         tot_w = 0
-        
+
         for w in words:
             w_str = str(w["word"]).strip().upper()
             is_emph = bool(w.get("is_emphasis", False))
-            
+
             bbox = chosen_font.getbbox(w_str)
             w_w = bbox[2] - bbox[0]
             w_h = bbox[3] - bbox[1]
@@ -286,34 +308,33 @@ class CaptionRenderer:
             })
             tot_w += w_w
         tot_w += space_w * (len(words) - 1)
-        
+
         # Determine canvas padding to allow clean rotation without edge clipping
         strip_pad = 80
         strip_w = tot_w + strip_pad * 2 + pad_x * 2
         strip_h = 240
         strip_img = Image.new("RGBA", (strip_w, strip_h), (0, 0, 0, 0))
         strip_draw = ImageDraw.Draw(strip_img)
-        
+
         draw_x = strip_pad + pad_x
         draw_y = (strip_h - 70) // 2
-        
+
         # Draw Full-Phrase Background Box if requested
         if bg_mode == "phrase":
             p_rect = [draw_x - pad_x, draw_y - pad_y, draw_x + tot_w + pad_x, draw_y + 68 + pad_y]
             strip_draw.rounded_rectangle(p_rect, radius=bg_radius, fill=bg_col)
-            
-        for wb in word_boxes:
+
+        for w_idx, wb in enumerate(word_boxes):
             w_str = wb["str"]
             w_w = wb["width"]
-            w_meta = wb["meta"]
             is_emph = wb["is_emphasis"]
-            is_active = (w_meta["start"] <= cur_time <= w_meta["end"] + 0.08)
-            
+            is_active = (w_idx == active_word_idx)
+
             # Word-specific background pill (e.g. around active word or emphasis tags)
             if (bg_mode == "word" and is_active) or (bg_mode == "emphasis" and is_emph):
                 w_rect = [draw_x - 10, draw_y - 6, draw_x + w_w + 10, draw_y + 62]
                 strip_draw.rounded_rectangle(w_rect, radius=10, fill=bg_col)
-                
+
             if is_active:
                 fill_color = active_col
                 y_offset = -4
@@ -326,32 +347,69 @@ class CaptionRenderer:
                 fill_color = primary_col
                 y_offset = 0
                 sw = stroke_w
-                
+
             pos_x = draw_x
             pos_y = draw_y + y_offset
-            
-            # Draw outline / stroke
+
+            # Native Pillow stroke + fill in a single call
             if sw > 0:
-                for dx in range(-sw, sw + 1):
-                    for dy in range(-sw, sw + 1):
-                        if dx * dx + dy * dy <= sw * sw:
-                            strip_draw.text((pos_x + dx, pos_y + dy), w_str, font=chosen_font, fill=stroke_col)
-                            
-            # Draw fill text
-            strip_draw.text((pos_x, pos_y), w_str, font=chosen_font, fill=fill_color)
+                strip_draw.text(
+                    (pos_x, pos_y),
+                    w_str,
+                    font=chosen_font,
+                    fill=fill_color,
+                    stroke_width=sw,
+                    stroke_fill=stroke_col,
+                )
+            else:
+                strip_draw.text((pos_x, pos_y), w_str, font=chosen_font, fill=fill_color)
             draw_x += w_w + space_w
-            
-        # Position on main overlay
+
+        # Position on target canvas and crop to non-empty bounding box
         base_y = int(img_h * float(self.style.get("position_ratio", 0.70)))
         center_x = img_w // 2
         center_y = base_y
-        
+
         if abs(rotation_angle) > 0.05:
-            # Bicubic rotation with expand
-            rotated_strip = strip_img.rotate(rotation_angle, resample=Image.BICUBIC, expand=True)
-            rot_w, rot_h = rotated_strip.size
-            overlay.paste(rotated_strip, (center_x - rot_w // 2, center_y - rot_h // 2), rotated_strip)
+            final_strip = strip_img.rotate(rotation_angle, resample=Image.BICUBIC, expand=True)
         else:
-            overlay.paste(strip_img, (center_x - strip_w // 2, center_y - strip_h // 2), strip_img)
-            
+            final_strip = strip_img
+
+        fw, fh = final_strip.size
+        paste_x = center_x - fw // 2
+        paste_y = center_y - fh // 2
+
+        sbbox = final_strip.getbbox()
+        if not sbbox:
+            self._strip_cache[cache_key] = None
+            return None
+
+        cropped_strip = final_strip.crop(sbbox)
+        bx1 = paste_x + sbbox[0]
+        by1 = paste_y + sbbox[1]
+        bx2 = paste_x + sbbox[2]
+        by2 = paste_y + sbbox[3]
+
+        # Clamp to target frame bounds
+        cx1 = max(0, bx1)
+        cy1 = max(0, by1)
+        cx2 = min(img_w, bx2)
+        cy2 = min(img_h, by2)
+        if cx2 <= cx1 or cy2 <= cy1:
+            self._strip_cache[cache_key] = None
+            return None
+
+        if cx1 != bx1 or cy1 != by1 or cx2 != bx2 or cy2 != by2:
+            cropped_strip = cropped_strip.crop((cx1 - bx1, cy1 - by1, cx2 - bx1, cy2 - by1))
+
+        result = (cropped_strip, (cx1, cy1, cx2, cy2))
+        self._strip_cache[cache_key] = result
+        return result
+
+    def render(self, img_w: int, img_h: int, cur_time: float, phrases: List[Dict[str, Any]]) -> Image.Image:
+        overlay = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+        cached = self.render_strip(img_w, img_h, cur_time, phrases)
+        if cached:
+            cropped_strip, (bx1, by1, _, _) = cached
+            overlay.paste(cropped_strip, (bx1, by1), cropped_strip)
         return overlay

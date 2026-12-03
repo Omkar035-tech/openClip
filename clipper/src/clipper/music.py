@@ -163,3 +163,94 @@ def add_track_to_library(file_path: str, title: str, artist: str, mood_tags: Lis
     with open(lib_path / "licenses.json", "w") as f:
         json.dump(licenses, f, indent=2)
     print(f"Added '{title}' to music library.")
+
+
+_GITHUB_CATALOG_CACHE: Dict[str, Any] = {"ts": 0.0, "tracks": []}
+
+
+def get_track_by_id(track_id: str, library_dir: str = "music_library") -> Optional[Dict[str, Any]]:
+    tracks, licenses = load_music_library(library_dir)
+    for t in tracks:
+        if t.get("id") == track_id:
+            res = dict(t)
+            res["abs_file_path"] = str(Path(library_dir) / t["file"])
+            res["license_info"] = licenses.get(track_id, {})
+            return res
+    return None
+
+
+def fetch_github_music_catalog(
+    repo: str = "rafaelreis-hotmart/Audio-Sample-files",
+    refresh: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Fetches free audio samples/tracks from a public GitHub repository via the GitHub Contents API,
+    cached for 30 minutes.
+    """
+    import time
+    now = time.time()
+    if not refresh and _GITHUB_CATALOG_CACHE["tracks"] and (now - _GITHUB_CATALOG_CACHE["ts"] < 1800.0):
+        return _GITHUB_CATALOG_CACHE["tracks"]
+
+    results: List[Dict[str, Any]] = []
+    try:
+        import httpx
+        resp = httpx.get(
+            f"https://api.github.com/repos/{repo}/contents",
+            headers={"User-Agent": "openClip-Studio/1.0", "Accept": "application/vnd.github+json"},
+            timeout=10.0,
+        )
+        if resp.status_code == 200:
+            for item in resp.json():
+                name = item.get("name") or ""
+                dl_url = item.get("download_url") or ""
+                if dl_url and name.lower().endswith((".mp3", ".ogg", ".wav", ".m4a")):
+                    tid = f"gh_{Path(name).stem.lower().replace(' ', '_')}"
+                    results.append({
+                        "id": tid,
+                        "title": Path(name).stem.replace("_", " ").replace("-", " ").title(),
+                        "artist": f"GitHub ({repo.split('/')[0]})",
+                        "moods": ["sample", "github", "free"],
+                        "stream_url": dl_url,
+                        "download_url": dl_url,
+                        "filename": name,
+                        "source": "github",
+                    })
+    except Exception:
+        pass
+
+    if results:
+        _GITHUB_CATALOG_CACHE["ts"] = now
+        _GITHUB_CATALOG_CACHE["tracks"] = results
+    return results
+
+
+def download_remote_track(
+    url: str,
+    title: str = "",
+    artist: str = "GitHub Free Audio",
+    moods: Optional[List[str]] = None,
+    library_dir: str = "music_library",
+) -> Dict[str, Any]:
+    import tempfile
+    import httpx
+
+    clean_name = Path(url.split("?")[0]).name or "remote_track.mp3"
+    lib_path = Path(library_dir)
+    tracks_dir = lib_path / "tracks"
+    tracks_dir.mkdir(parents=True, exist_ok=True)
+    dest = tracks_dir / clean_name
+
+    if not dest.exists():
+        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+            r = client.get(url, headers={"User-Agent": "openClip-Studio/1.0"})
+            r.raise_for_status()
+            with tempfile.NamedTemporaryFile(delete=False) as tmp:
+                tmp.write(r.content)
+                tmp_path = tmp.name
+        add_track_to_library(tmp_path, title or Path(clean_name).stem, artist, moods or ["custom", "github"], "CC0 / Public Sample", library_dir)
+        os.unlink(tmp_path)
+
+    track_id = Path(clean_name).stem.lower().replace(" ", "_")
+    found = get_track_by_id(track_id, library_dir)
+    return found or {"id": track_id, "title": title or Path(clean_name).stem, "file": f"tracks/{clean_name}"}

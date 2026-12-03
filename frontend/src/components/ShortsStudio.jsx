@@ -18,8 +18,19 @@ import {
   Sliders,
   Crop,
   Zap,
-  Square
+  Square,
+  ChevronDown,
+  RefreshCw,
+  Download,
+  CircleChevronsRight,
+  Plus
 } from "lucide-react"
+import {
+  SocialPlatformIcon,
+  PROMO_POSITION_PRESETS,
+  fontFileToCssFamily,
+  DEFAULT_PROMO_CONFIG
+} from "@/components/PromoPlaygroundModal"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -27,6 +38,7 @@ import { Select } from "@/components/ui/select"
 import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
 import { Badge } from "@/components/ui/badge"
+import { Popover, PopoverTrigger, PopoverContent } from "@/components/ui/popover"
 
 export function ShortsStudio({
   videoPath,
@@ -54,6 +66,7 @@ export function ShortsStudio({
   setManualCamBox,
   manualGameBox,
   setManualGameBox,
+  availableFonts = [],
   fontFamily,
   setFontFamily,
   fontSize,
@@ -90,6 +103,9 @@ export function ShortsStudio({
   onStopClipping,
   generationState,
   onOpenCaptionPlayground,
+  promoConfig = DEFAULT_PROMO_CONFIG,
+  setPromoConfig,
+  onOpenPromoPlayground,
   onOpenOstModal,
   onOpenYouTubeModal,
   galleryProjects,
@@ -102,11 +118,172 @@ export function ShortsStudio({
   const fileInputRef = React.useRef(null)
   const videoPlayerRef = React.useRef(null)
   const cropWrapperRef = React.useRef(null)
+  const audioPreviewRef = React.useRef(null)
   const [isPlaying, setIsPlaying] = React.useState(false)
   const [isMuted, setIsMuted] = React.useState(false)
-  const [currentTimecode, setCurrentTimecode] = React.useState("00:32 / 01:15")
+  const [progressPct, setProgressPct] = React.useState(0)
+  const [currentTimecode, setCurrentTimecode] = React.useState("00:00 / 00:00")
   const [uploadProgress, setUploadProgress] = React.useState({ show: false, pct: 0, status: "" })
   const [simulatedFlip, setSimulatedFlip] = React.useState(false)
+
+  // Processing Elapsed & Estimated Time Remaining (min:sec)
+  const procStartMsRef = React.useRef(null)
+  const smoothedEtaRef = React.useRef(null)
+  const lastProgressRef = React.useRef(0)
+  const [procElapsedSec, setProcElapsedSec] = React.useState(0)
+  const [procEtaSec, setProcEtaSec] = React.useState(null)
+
+  React.useEffect(() => {
+    const status = generationState?.status
+    const pct = Number(generationState?.progress || 0)
+
+    if (status === 'processing') {
+      if (!procStartMsRef.current) {
+        procStartMsRef.current = Date.now()
+        smoothedEtaRef.current = null
+        lastProgressRef.current = pct
+        setProcElapsedSec(0)
+        setProcEtaSec(null)
+      }
+
+      if (pct > lastProgressRef.current && pct > 0 && pct < 100 && procStartMsRef.current) {
+        const elapsed = Math.max(1, (Date.now() - procStartMsRef.current) / 1000)
+        const rawEta = Math.max(0, elapsed * ((100 - pct) / pct))
+        smoothedEtaRef.current =
+          smoothedEtaRef.current === null
+            ? rawEta
+            : smoothedEtaRef.current * 0.45 + rawEta * 0.55
+        lastProgressRef.current = pct
+        setProcEtaSec(Math.max(0, Math.round(smoothedEtaRef.current)))
+      }
+    } else if (status === 'completed') {
+      if (procStartMsRef.current) {
+        setProcElapsedSec(Math.max(0, Math.round((Date.now() - procStartMsRef.current) / 1000)))
+      }
+      setProcEtaSec(0)
+      procStartMsRef.current = null
+      smoothedEtaRef.current = null
+      lastProgressRef.current = 0
+    } else {
+      procStartMsRef.current = null
+      smoothedEtaRef.current = null
+      lastProgressRef.current = 0
+      setProcEtaSec(null)
+    }
+  }, [generationState?.status, generationState?.progress])
+
+  React.useEffect(() => {
+    if (generationState?.status !== 'processing') return
+    const timer = setInterval(() => {
+      if (procStartMsRef.current) {
+        setProcElapsedSec(Math.max(0, Math.floor((Date.now() - procStartMsRef.current) / 1000)))
+      }
+      if (smoothedEtaRef.current !== null && smoothedEtaRef.current > 0) {
+        smoothedEtaRef.current = Math.max(0, smoothedEtaRef.current - 1)
+        setProcEtaSec(Math.round(smoothedEtaRef.current))
+      }
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [generationState?.status])
+
+  const formatMinSec = (sec) => {
+    if (sec === null || sec === undefined || !Number.isFinite(sec)) return "--:--"
+    const s = Math.max(0, Math.floor(sec))
+    const m = Math.floor(s / 60)
+    const r = s % 60
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`
+  }
+
+  // OST Popover & Preview State
+  const [ostOpen, setOstOpen] = React.useState(false)
+  const [musicLib, setMusicLib] = React.useState({ local_tracks: [], github_tracks: [] })
+  const [previewTrackId, setPreviewTrackId] = React.useState(null)
+  const [downloadingTrackId, setDownloadingTrackId] = React.useState(null)
+  const [loadingMusic, setLoadingMusic] = React.useState(false)
+
+  const fetchMusicLibrary = React.useCallback(async (refresh = false) => {
+    setLoadingMusic(true)
+    try {
+      const res = await fetch(`/api/music/library?refresh=${refresh ? 1 : 0}&include_github=1`)
+      if (res.ok) {
+        const data = await res.json()
+        setMusicLib({
+          local_tracks: data.local_tracks || [],
+          github_tracks: data.github_tracks || []
+        })
+      }
+    } catch { /* ignore */ } finally {
+      setLoadingMusic(false)
+    }
+  }, [])
+
+  React.useEffect(() => {
+    fetchMusicLibrary(false)
+  }, [fetchMusicLibrary])
+
+  React.useEffect(() => {
+    if (!ostOpen && audioPreviewRef.current) {
+      audioPreviewRef.current.pause()
+      setPreviewTrackId(null)
+    }
+  }, [ostOpen])
+
+  React.useEffect(() => {
+    setProgressPct(0)
+    setIsPlaying(false)
+    setCurrentTimecode("00:00 / 00:00")
+  }, [activeClip?.file, videoPath])
+
+  const formatTimecode = (c, d) => {
+    const safeC = Number.isFinite(c) ? c : 0
+    const safeD = Number.isFinite(d) && d > 0 ? d : 0
+    const cm = Math.floor(safeC / 60)
+    const cs = Math.floor(safeC % 60)
+    const dm = Math.floor(safeD / 60)
+    const ds = Math.floor(safeD % 60)
+    return `${String(cm).padStart(2, '0')}:${String(cs).padStart(2, '0')} / ${String(dm).padStart(2, '0')}:${String(ds).padStart(2, '0')}`
+  }
+
+  const toggleAudioPreview = (track, e) => {
+    e.stopPropagation()
+    const audio = audioPreviewRef.current
+    if (!audio) return
+    if (previewTrackId === track.id) {
+      audio.pause()
+      setPreviewTrackId(null)
+      return
+    }
+    audio.src = track.stream_url
+    audio.play().then(() => setPreviewTrackId(track.id)).catch(() => setPreviewTrackId(null))
+  }
+
+  const selectOstTrack = async (track) => {
+    if (audioPreviewRef.current) {
+      audioPreviewRef.current.pause()
+      setPreviewTrackId(null)
+    }
+    if (track.source === 'github') {
+      setDownloadingTrackId(track.id)
+      try {
+        const res = await fetch('/api/music/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: track.download_url, title: track.title, artist: track.artist, moods: track.moods })
+        })
+        const data = await res.json()
+        if (res.ok && data.track) {
+          setOstSelect(data.track.id)
+          fetchMusicLibrary(false)
+          setOstOpen(false)
+        }
+      } finally {
+        setDownloadingTrackId(null)
+      }
+    } else {
+      setOstSelect(track.id)
+      setOstOpen(false)
+    }
+  }
 
   // In preview canvas, toggle flip every 1.5s when randomFlip is active
   React.useEffect(() => {
@@ -339,8 +516,8 @@ export function ShortsStudio({
   const gameBox = manualGameBox || [380, 0, 1540, 1080]
   const [gbX, gbY, gbW, gbH] = gameBox
 
-  // Mouse handlers for dragging manual crop boxes (Webcam or Game)
-  const handleCropMouseDown = (e, target = 'cam') => {
+  // Mouse handlers for dragging & resizing manual crop boxes (Webcam or Game)
+  const handleCropMouseDown = (e, target = 'cam', mode = 'move') => {
     e.preventDefault()
     e.stopPropagation()
     setActiveCropTarget(target)
@@ -351,7 +528,10 @@ export function ShortsStudio({
       y: e.clientY,
       boxX: activeBox[0],
       boxY: activeBox[1],
-      target: target
+      boxW: activeBox[2],
+      boxH: activeBox[3],
+      target,
+      mode
     })
   }
 
@@ -364,15 +544,50 @@ export function ShortsStudio({
 
     const scaleX = videoNaturalDims.width / wrapW
     const scaleY = videoNaturalDims.height / wrapH
+    const dxPx = Math.round(dx * scaleX)
+    const dyPx = Math.round(dy * scaleY)
+    const natW = videoNaturalDims.width
+    const natH = videoNaturalDims.height
+    const MIN_W = 80
+    const MIN_H = 60
+
+    const mode = dragStart.mode || 'move'
+    const origX = dragStart.boxX ?? 0
+    const origY = dragStart.boxY ?? 0
+    const origW = dragStart.boxW ?? (dragStart.target === 'cam' ? cbW : gbW)
+    const origH = dragStart.boxH ?? (dragStart.target === 'cam' ? cbH : gbH)
+
+    let newX = origX
+    let newY = origY
+    let newW = origW
+    let newH = origH
+
+    if (mode === 'move') {
+      newX = Math.max(0, Math.min(natW - origW, origX + dxPx))
+      newY = Math.max(0, Math.min(natH - origH, origY + dyPx))
+    } else {
+      if (mode.includes('e')) {
+        newW = Math.max(MIN_W, Math.min(natW - origX, origW + dxPx))
+      }
+      if (mode.includes('s')) {
+        newH = Math.max(MIN_H, Math.min(natH - origY, origH + dyPx))
+      }
+      if (mode.includes('w')) {
+        const clampedX = Math.max(0, Math.min(origX + origW - MIN_W, origX + dxPx))
+        newW = origX + origW - clampedX
+        newX = clampedX
+      }
+      if (mode.includes('n')) {
+        const clampedY = Math.max(0, Math.min(origY + origH - MIN_H, origY + dyPx))
+        newH = origY + origH - clampedY
+        newY = clampedY
+      }
+    }
 
     if (dragStart.target === 'cam') {
-      const newX = Math.max(0, Math.min(videoNaturalDims.width - cbW, dragStart.boxX + Math.round(dx * scaleX)))
-      const newY = Math.max(0, Math.min(videoNaturalDims.height - cbH, dragStart.boxY + Math.round(dy * scaleY)))
-      setManualCamBox([newX, newY, cbW, cbH])
+      setManualCamBox([newX, newY, newW, newH])
     } else {
-      const newX = Math.max(0, Math.min(videoNaturalDims.width - gbW, dragStart.boxX + Math.round(dx * scaleX)))
-      const newY = Math.max(0, Math.min(videoNaturalDims.height - gbH, dragStart.boxY + Math.round(dy * scaleY)))
-      setManualGameBox([newX, newY, gbW, gbH])
+      setManualGameBox([newX, newY, newW, newH])
     }
   }
 
@@ -715,10 +930,10 @@ export function ShortsStudio({
                           </div>
                         )}
 
-                        {/* Draggable Webcam Box (Purple) */}
+                        {/* Draggable & Resizable Webcam Box (Purple) */}
                         {cropWrapperRef.current && (
                           <div
-                            onMouseDown={(e) => handleCropMouseDown(e, 'cam')}
+                            onMouseDown={(e) => handleCropMouseDown(e, 'cam', 'move')}
                             className={`absolute border-2 cursor-move transition-shadow hover:shadow-lg ${
                               activeCropTarget === 'cam'
                                 ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] z-20 shadow-md ring-1 ring-[var(--color-accent)]'
@@ -734,13 +949,22 @@ export function ShortsStudio({
                             <span className="absolute top-0.5 left-1 text-[8px] font-mono font-bold text-white bg-purple-900/80 px-1 rounded pointer-events-none border border-purple-500/50">
                               Cam Box
                             </span>
+                            {/* Edge & Corner Resize Handles */}
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'cam', 'n')} className="absolute -top-1 left-2 right-2 h-2 cursor-ns-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'cam', 's')} className="absolute -bottom-1 left-2 right-2 h-2 cursor-ns-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'cam', 'w')} className="absolute top-2 bottom-2 -left-1 w-2 cursor-ew-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'cam', 'e')} className="absolute top-2 bottom-2 -right-1 w-2 cursor-ew-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'cam', 'nw')} className="absolute -top-1 -left-1 w-2.5 h-2.5 rounded-full bg-purple-400 border border-white cursor-nwse-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'cam', 'ne')} className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-purple-400 border border-white cursor-nesw-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'cam', 'sw')} className="absolute -bottom-1 -left-1 w-2.5 h-2.5 rounded-full bg-purple-400 border border-white cursor-nesw-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'cam', 'se')} className="absolute -bottom-1 -right-1 w-2.5 h-2.5 rounded-full bg-purple-400 border border-white cursor-nwse-resize" />
                           </div>
                         )}
 
-                        {/* Draggable Gameplay Region Box (Cyan) */}
+                        {/* Draggable & Resizable Gameplay Region Box (Cyan) */}
                         {cropWrapperRef.current && (
                           <div
-                            onMouseDown={(e) => handleCropMouseDown(e, 'game')}
+                            onMouseDown={(e) => handleCropMouseDown(e, 'game', 'move')}
                             className={`absolute border-2 cursor-move transition-shadow hover:shadow-lg ${
                               activeCropTarget === 'game'
                                 ? 'border-cyan-400 bg-cyan-500/20 z-20 shadow-md ring-1 ring-cyan-400'
@@ -756,6 +980,15 @@ export function ShortsStudio({
                             <span className="absolute top-0.5 left-1 text-[8px] font-mono font-bold text-white bg-cyan-900/80 px-1 rounded pointer-events-none border border-cyan-500/50">
                               Game Region
                             </span>
+                            {/* Edge & Corner Resize Handles */}
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'game', 'n')} className="absolute -top-1 left-2 right-2 h-2 cursor-ns-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'game', 's')} className="absolute -bottom-1 left-2 right-2 h-2 cursor-ns-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'game', 'w')} className="absolute top-2 bottom-2 -left-1 w-2 cursor-ew-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'game', 'e')} className="absolute top-2 bottom-2 -right-1 w-2 cursor-ew-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'game', 'nw')} className="absolute -top-1 -left-1 w-2.5 h-2.5 rounded-full bg-cyan-400 border border-white cursor-nwse-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'game', 'ne')} className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-cyan-400 border border-white cursor-nesw-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'game', 'sw')} className="absolute -bottom-1 -left-1 w-2.5 h-2.5 rounded-full bg-cyan-400 border border-white cursor-nesw-resize" />
+                            <div onMouseDown={(e) => handleCropMouseDown(e, 'game', 'se')} className="absolute -bottom-1 -right-1 w-2.5 h-2.5 rounded-full bg-cyan-400 border border-white cursor-nwse-resize" />
                           </div>
                         )}
                       </div>
@@ -936,11 +1169,21 @@ export function ShortsStudio({
                   onChange={(e) => setFontFamily(e.target.value)}
                   className="h-8 text-xs font-semibold"
                 >
-                  <option value="Montserrat">Montserrat ExtraBold</option>
-                  <option value="Anton">Anton Impact</option>
-                  <option value="Bebas Neue">Bebas Neue Bold</option>
-                  <option value="Poppins">Poppins Heavy</option>
-                  <option value="Inter">Inter Black</option>
+                  {availableFonts.length > 0 ? (
+                    availableFonts.map((f) => {
+                      const fam = f.replace(/\.(ttf|otf)$/i, '').replace(/-(Regular|Bold|ExtraBold)$/i, '').replace(/([a-z])([A-Z])/g, '$1 $2')
+                      const label = f.replace(/\.(ttf|otf)$/i, '').replace(/-/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2')
+                      return <option key={f} value={fam}>{label}</option>
+                    })
+                  ) : (
+                    <>
+                      <option value="Montserrat">Montserrat ExtraBold</option>
+                      <option value="Anton">Anton Impact</option>
+                      <option value="Bebas Neue">Bebas Neue Bold</option>
+                      <option value="Poppins">Poppins Heavy</option>
+                      <option value="Inter">Inter Black</option>
+                    </>
+                  )}
                 </Select>
               </div>
               <div>
@@ -1136,16 +1379,113 @@ export function ShortsStudio({
               </span>
             </div>
             <div className="grid grid-cols-2 gap-2">
-              <Select
-                value={ostSelect}
-                onChange={(e) => setOstSelect(e.target.value)}
-                className="h-7 text-xs"
-              >
-                <option value="none">No Background OST</option>
-                <option value="electronic">Viral Tech Phonk</option>
-                <option value="lofi">Chill Lo-Fi Beat</option>
-                <option value="suspense">Dark Suspense Tension</option>
-              </Select>
+              <audio ref={audioPreviewRef} onEnded={() => setPreviewTrackId(null)} className="hidden" />
+              <Popover open={ostOpen} onOpenChange={setOstOpen}>
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    className="h-7 px-2.5 rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-text)] text-xs flex items-center justify-between gap-1.5 hover:border-[var(--color-accent)] truncate"
+                  >
+                    <span className="truncate">
+                      {ostSelect === 'none'
+                        ? 'No Background OST'
+                        : ostSelect === 'auto'
+                        ? 'Auto Mood-Match (AI)'
+                        : (musicLib.local_tracks.find((t) => t.id === ostSelect)?.title || ostSelect)}
+                    </span>
+                    <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[var(--color-muted)]" />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent className="w-72 p-2 max-h-80 overflow-y-auto space-y-1 bg-[var(--color-card)] border border-[var(--color-line)]" align="start">
+                  <div className="flex items-center justify-between px-1.5 pb-1 border-b border-[var(--color-line)]">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted)]">Select &amp; Preview OST</span>
+                    <button
+                      type="button"
+                      onClick={() => fetchMusicLibrary(true)}
+                      className="text-[10px] text-[var(--color-muted)] hover:text-[var(--color-accent)] flex items-center gap-1"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingMusic ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => { setOstSelect('none'); setOstOpen(false) }}
+                    className={`w-full text-left px-2 py-1.5 rounded-lg text-xs flex items-center justify-between hover:bg-[var(--color-surface)] ${ostSelect === 'none' ? 'bg-[var(--color-accent-soft)] text-[var(--color-accent)] font-semibold' : ''}`}
+                  >
+                    <span>No Background OST</span>
+                    {ostSelect === 'none' && <Check className="w-3.5 h-3.5" />}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => { setOstSelect('auto'); setOstOpen(false) }}
+                    className={`w-full text-left px-2 py-1.5 rounded-lg text-xs flex items-center justify-between hover:bg-[var(--color-surface)] ${ostSelect === 'auto' ? 'bg-[var(--color-accent-soft)] text-[var(--color-accent)] font-semibold' : ''}`}
+                  >
+                    <span>Auto Mood-Match (AI)</span>
+                    {ostSelect === 'auto' && <Check className="w-3.5 h-3.5" />}
+                  </button>
+
+                  <div className="text-[9px] font-bold uppercase tracking-wider text-[var(--color-muted)] px-1.5 pt-1">
+                    Local Library ({musicLib.local_tracks.length})
+                  </div>
+                  {musicLib.local_tracks.map((t) => (
+                    <div
+                      key={t.id}
+                      onClick={() => selectOstTrack(t)}
+                      className={`px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-2 cursor-pointer hover:bg-[var(--color-surface)] ${ostSelect === t.id ? 'bg-[var(--color-accent-soft)] text-[var(--color-accent)] font-semibold' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => toggleAudioPreview(t, e)}
+                        title={previewTrackId === t.id ? 'Stop preview' : 'Preview track'}
+                        className="h-6 w-6 rounded-md bg-[var(--color-surface)] border border-[var(--color-line)] flex items-center justify-center shrink-0 hover:border-[var(--color-accent)]"
+                      >
+                        {previewTrackId === t.id ? <Square className="w-2.5 h-2.5 fill-current text-[var(--color-accent)]" /> : <Play className="w-2.5 h-2.5 fill-current" />}
+                      </button>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate">{t.title}</div>
+                        <div className="text-[9px] text-[var(--color-muted)] truncate">{t.artist} · {(t.moods || []).slice(0, 2).join(', ')}</div>
+                      </div>
+                      {ostSelect === t.id && <Check className="w-3.5 h-3.5 shrink-0" />}
+                    </div>
+                  ))}
+
+                  {musicLib.github_tracks.length > 0 && (
+                    <>
+                      <div className="text-[9px] font-bold uppercase tracking-wider text-[var(--color-muted)] px-1.5 pt-1.5">
+                        GitHub Free Audio ({musicLib.github_tracks.length})
+                      </div>
+                      {musicLib.github_tracks.map((t) => (
+                        <div
+                          key={t.id}
+                          onClick={() => selectOstTrack(t)}
+                          className="px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-2 cursor-pointer hover:bg-[var(--color-surface)]"
+                        >
+                          <button
+                            type="button"
+                            onClick={(e) => toggleAudioPreview(t, e)}
+                            title={previewTrackId === t.id ? 'Stop preview' : 'Preview track'}
+                            className="h-6 w-6 rounded-md bg-[var(--color-surface)] border border-[var(--color-line)] flex items-center justify-center shrink-0 hover:border-[var(--color-accent)]"
+                          >
+                            {previewTrackId === t.id ? <Square className="w-2.5 h-2.5 fill-current text-[var(--color-accent)]" /> : <Play className="w-2.5 h-2.5 fill-current" />}
+                          </button>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate">{t.title}</div>
+                            <div className="text-[9px] text-[var(--color-muted)] truncate">{t.artist}</div>
+                          </div>
+                          {downloadingTrackId === t.id ? (
+                            <RefreshCw className="w-3 h-3 animate-spin shrink-0 text-[var(--color-accent)]" />
+                          ) : (
+                            <Download className="w-3 h-3 shrink-0 text-[var(--color-muted)]" />
+                          )}
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </PopoverContent>
+              </Popover>
               <Select
                 value={musicLevel}
                 onChange={(e) => setMusicLevel(parseFloat(e.target.value))}
@@ -1187,6 +1527,194 @@ export function ShortsStudio({
             </div>
           </div>
 
+          {/* 5. Social Promos Overlay */}
+          <div className="p-3 rounded-2xl bg-[var(--color-card)] border border-[var(--color-line)] shadow-sm space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-[var(--color-accent)]" />
+                <span className="text-[11px] font-bold text-[var(--color-text)] uppercase tracking-wider">Social Promos</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenPromoPlayground}
+                  className="text-[10px] font-semibold text-[var(--color-accent)] hover:underline"
+                >
+                  Preview ↗
+                </button>
+                <Switch
+                  checked={Boolean(promoConfig?.enabled)}
+                  onCheckedChange={(v) => setPromoConfig?.((prev) => ({ ...prev, enabled: v }))}
+                />
+              </div>
+            </div>
+
+            {promoConfig?.enabled ? (
+              <div className="space-y-2">
+                {/* Quick Editable Handles */}
+                <div className="space-y-1 max-h-36 overflow-y-auto pr-0.5">
+                  {(promoConfig.items || []).map((it) => (
+                    <div key={it.id} className="flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={it.enabled}
+                        onChange={(e) =>
+                          setPromoConfig?.((prev) => ({
+                            ...prev,
+                            items: (prev.items || []).map((x) => (x.id === it.id ? { ...x, enabled: e.target.checked } : x))
+                          }))
+                        }
+                        className="accent-[var(--color-accent)] cursor-pointer shrink-0"
+                      />
+                      <SocialPlatformIcon platform={it.platform} customIconUrl={it.custom_icon_url} size={16} />
+                      <Input
+                        value={it.username}
+                        onChange={(e) =>
+                          setPromoConfig?.((prev) => ({
+                            ...prev,
+                            items: (prev.items || []).map((x) => (x.id === it.id ? { ...x, username: e.target.value } : x))
+                          }))
+                        }
+                        placeholder={`${it.label} handle`}
+                        className="h-6 text-[10px] px-2 flex-1"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                {/* Position & Font */}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <Select
+                    value={promoConfig.position_preset || "top_center"}
+                    onChange={(e) => {
+                      const p = PROMO_POSITION_PRESETS.find((pr) => pr.id === e.target.value)
+                      if (p && p.x !== null) {
+                        setPromoConfig?.((prev) => ({ ...prev, position_preset: p.id, x_pct: p.x, y_pct: p.y }))
+                      } else {
+                        setPromoConfig?.((prev) => ({ ...prev, position_preset: e.target.value }))
+                      }
+                    }}
+                    className="h-7 text-[10px]"
+                  >
+                    {PROMO_POSITION_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id}>{p.label}</option>
+                    ))}
+                  </Select>
+                  <Select
+                    value={promoConfig.font_file || "Montserrat-ExtraBold.ttf"}
+                    onChange={(e) => setPromoConfig?.((prev) => ({ ...prev, font_file: e.target.value }))}
+                    className="h-7 text-[10px]"
+                  >
+                    {availableFonts.length > 0 ? (
+                      availableFonts.map((f) => (
+                        <option key={f} value={f}>{fontFileToCssFamily(f)}</option>
+                      ))
+                    ) : (
+                      <option value="Montserrat-ExtraBold.ttf">Montserrat ExtraBold</option>
+                    )}
+                  </Select>
+                </div>
+
+                {/* Promo Font Size */}
+                <div className="flex items-center gap-2 px-0.5">
+                  <span className="text-[10px] text-[var(--color-muted)] shrink-0">Size: {promoConfig.font_size ?? 24}px</span>
+                  <Slider
+                    min={14}
+                    max={72}
+                    step={1}
+                    value={promoConfig.font_size ?? 24}
+                    onValueChange={(v) => setPromoConfig?.((prev) => ({ ...prev, font_size: v }))}
+                    className="flex-1"
+                  />
+                </div>
+
+                {/* 3-Phase Animation Combo */}
+                <div className="grid grid-cols-3 gap-1">
+                  <Select
+                    value={promoConfig.fade_in || "fade"}
+                    onChange={(e) => setPromoConfig?.((prev) => ({ ...prev, fade_in: e.target.value }))}
+                    className="h-6 text-[9px] px-1"
+                    title="Fade In Animation"
+                  >
+                    <option value="fade">In: Fade</option>
+                    <option value="slide_up">In: Slide Up</option>
+                    <option value="slide_down">In: Slide Dn</option>
+                    <option value="none">In: None</option>
+                  </Select>
+                  <Select
+                    value={promoConfig.middle_anim || "float"}
+                    onChange={(e) => setPromoConfig?.((prev) => ({ ...prev, middle_anim: e.target.value }))}
+                    className="h-6 text-[9px] px-1"
+                    title="Middle Animation"
+                  >
+                    <option value="float">Mid: Float</option>
+                    <option value="pulse">Mid: Pulse</option>
+                    <option value="none">Mid: None</option>
+                  </Select>
+                  <Select
+                    value={promoConfig.fade_out || "fade"}
+                    onChange={(e) => setPromoConfig?.((prev) => ({ ...prev, fade_out: e.target.value }))}
+                    className="h-6 text-[9px] px-1"
+                    title="Fade Out Animation"
+                  >
+                    <option value="fade">Out: Fade</option>
+                    <option value="slide_up">Out: Slide Up</option>
+                    <option value="slide_down">Out: Slide Dn</option>
+                    <option value="none">Out: None</option>
+                  </Select>
+                </div>
+
+                {/* Border Toggle + Add Custom + Preview Button */}
+                <div className="flex items-center justify-between pt-0.5 text-[10px]">
+                  <label className="flex items-center gap-1 cursor-pointer text-[var(--color-muted)]">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(promoConfig.border_enabled)}
+                      onChange={(e) => setPromoConfig?.((prev) => ({ ...prev, border_enabled: e.target.checked }))}
+                      className="accent-[var(--color-accent)]"
+                    />
+                    <span>Border</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPromoConfig?.((prev) => ({
+                        ...prev,
+                        items: [
+                          ...(prev.items || []),
+                          {
+                            id: `custom_${Date.now()}`,
+                            platform: "custom",
+                            label: "Custom",
+                            username: "@custom_promo",
+                            enabled: true,
+                            custom_icon_url: ""
+                          }
+                        ]
+                      }))
+                    }
+                    className="text-[10px] text-[var(--color-muted)] hover:text-[var(--color-accent)] inline-flex items-center gap-0.5"
+                  >
+                    <Plus className="w-3 h-3" /> Custom
+                  </button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={onOpenPromoPlayground}
+                    className="h-6 px-2 text-[10px] border-[var(--color-accent)]/40 text-[var(--color-accent)]"
+                  >
+                    Studio &amp; Drag ↗
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="text-[10px] text-[var(--color-muted)] italic">
+                None (Promos hidden on rendered reels)
+              </div>
+            )}
+          </div>
+
         </div>
 
         {/* ========================================================
@@ -1215,50 +1743,37 @@ export function ShortsStudio({
             </div>
           </div>
 
-          {/* Central Video Player (Visual Centerpiece matching Image 1) */}
+          {/* Central Video Player */}
           <div className="flex-1 bg-black rounded-3xl border-2 border-[var(--color-line)] overflow-hidden relative shadow-2xl flex items-center justify-center min-h-[380px] max-h-[560px]">
-            {/* Aspect Ratio Container */}
-            <div className="relative h-full aspect-[9/16] max-w-full bg-neutral-950 flex items-center justify-center overflow-hidden shadow-2xl">
+            <div className="relative w-full h-full bg-black flex items-center justify-center overflow-hidden">
               <video
                 ref={videoPlayerRef}
                 playsInline
+                preload="metadata"
                 src={activeClip ? activeClip.file : (videoPath ? `/api/source-video-stream?path=${encodeURIComponent(videoPath)}` : undefined)}
-                className="w-full h-full object-cover"
+                className="w-full h-full object-contain bg-black"
                 onPlay={() => setIsPlaying(true)}
                 onPause={() => setIsPlaying(false)}
+                onEnded={() => {
+                  setIsPlaying(false)
+                  setProgressPct(100)
+                }}
+                onLoadedMetadata={() => {
+                  if (videoPlayerRef.current) {
+                    const d = videoPlayerRef.current.duration || 0
+                    setProgressPct(0)
+                    setCurrentTimecode(formatTimecode(0, d))
+                  }
+                }}
                 onTimeUpdate={() => {
                   if (videoPlayerRef.current) {
-                    const c = videoPlayerRef.current.currentTime
-                    const d = videoPlayerRef.current.duration || 1
-                    const cm = Math.floor(c / 60)
-                    const cs = Math.floor(c % 60)
-                    const dm = Math.floor(d / 60)
-                    const ds = Math.floor(d % 60)
-                    setCurrentTimecode(
-                      `${String(cm).padStart(2, '0')}:${String(cs).padStart(2, '0')} / ${String(dm).padStart(2, '0')}:${String(ds).padStart(2, '0')}`
-                    )
+                    const c = videoPlayerRef.current.currentTime || 0
+                    const d = videoPlayerRef.current.duration || 0
+                    setCurrentTimecode(formatTimecode(c, d))
+                    setProgressPct(d > 0 ? Math.min(100, (c / d) * 100) : 0)
                   }
                 }}
               />
-
-              {/* Subtitle / Karaoke preview overlay synchronized with style */}
-              {/* <div className="absolute bottom-16 inset-x-4 pointer-events-none flex justify-center text-center">
-                <div
-                  className="px-4 py-1.5 rounded-2xl bg-black/60 backdrop-blur-sm border border-white/10 font-extrabold text-xl tracking-wide uppercase drop-shadow-[0_4px_8px_rgba(0,0,0,0.9)] transition-all duration-300"
-                  style={{
-                    fontFamily: fontFamily,
-                    transform: `rotate(${effectiveRotationAngle}deg)`,
-                    color: resolvedActiveColor,
-                    textShadow: `
-                      -${strokeWidth}px -${strokeWidth}px 0 ${strokeColor},  ${strokeWidth}px -${strokeWidth}px 0 ${strokeColor},
-                      -${strokeWidth}px  ${strokeWidth}px 0 ${strokeColor},  ${strokeWidth}px  ${strokeWidth}px 0 ${strokeColor},
-                       0px 4px 8px rgba(0,0,0,0.95)
-                    `
-                  }}
-                >
-                  <span>WHAT?!</span>
-                </div>
-              </div> */}
             </div>
 
             {/* Floating Viral Hook Score Badge */}
@@ -1281,15 +1796,15 @@ export function ShortsStudio({
                 className="h-8 px-2.5 rounded-xl border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-text)] text-xs"
                 title="Rewind 5s"
               >
-                ⏪ -5s
+                <CircleChevronsRight className="w-4 h-4 rotate-180" />
               </Button>
               <Button
                 size="sm"
                 onClick={togglePlay}
-                className="h-8 px-4 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold flex items-center gap-1.5 shadow"
+                className="h-8 px-3 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold flex items-center justify-center shadow"
+                title={isPlaying ? "Pause" : "Play"}
               >
-                {isPlaying ? <Pause className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current" />}
-                <span>{isPlaying ? "Pause" : "Play"}</span>
+                {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
               </Button>
               <Button
                 variant="outline"
@@ -1300,7 +1815,7 @@ export function ShortsStudio({
                 className="h-8 px-2.5 rounded-xl border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-text)] text-xs"
                 title="Forward 5s"
               >
-                +5s ⏩
+                <CircleChevronsRight className="w-4 h-4" />
               </Button>
             </div>
 
@@ -1309,10 +1824,15 @@ export function ShortsStudio({
               <Slider
                 min={0}
                 max={100}
-                defaultValue={35}
+                step={0.2}
+                value={progressPct}
                 onValueChange={(val) => {
+                  const pct = Array.isArray(val) ? val[0] : val
+                  setProgressPct(pct)
                   if (videoPlayerRef.current && videoPlayerRef.current.duration) {
-                    videoPlayerRef.current.currentTime = (val / 100) * videoPlayerRef.current.duration
+                    const nextT = (pct / 100) * videoPlayerRef.current.duration
+                    videoPlayerRef.current.currentTime = nextT
+                    setCurrentTimecode(formatTimecode(nextT, videoPlayerRef.current.duration))
                   }
                 }}
               />
@@ -1431,6 +1951,20 @@ export function ShortsStudio({
               />
             </div>
 
+            {(generationState.status === 'processing' || (generationState.status === 'completed' && procElapsedSec > 0)) && (
+              <div className="flex items-center justify-between text-[11px] font-mono px-2.5 py-1.5 rounded-xl bg-[var(--color-surface)] border border-[var(--color-line)]">
+                <span className="text-[var(--color-muted)]">
+                  {generationState.status === 'processing' ? 'Est. Time:' : 'Total Time:'}{' '}
+                  <strong className="text-[var(--color-accent)]">
+                    {generationState.status === 'processing' ? formatMinSec(procEtaSec) : formatMinSec(procElapsedSec)}
+                  </strong>
+                </span>
+                <span className="text-[var(--color-muted)]">
+                  Elapsed: <strong className="text-[var(--color-text)]">{formatMinSec(procElapsedSec)}</strong>
+                </span>
+              </div>
+            )}
+
             <p className="text-xs font-medium text-[var(--color-muted)]">{generationState.stage}</p>
 
             {/* 5-Stage Stepper */}
@@ -1525,7 +2059,7 @@ export function ShortsStudio({
 
             {/* Folder selection pills */}
             {galleryProjects.length > 0 && (
-              <div className="hidden sm:flex items-center gap-1.5 pl-2 border-l border-[var(--color-line)] overflow-x-auto max-w-sm custom-scrollbar">
+              <div className="hidden sm:flex items-center gap-1.5 pl-2 border-l border-[var(--color-line)] overflow-x-auto max-w-2xl custom-scrollbar">
                 {galleryProjects.map((p, idx) => (
                   <button
                     key={p.folder_name}

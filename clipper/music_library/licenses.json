@@ -106,5 +106,29 @@
     "commercial_ok": true,
     "attribution_required": true,
     "attribution": "\"Movement Proposition\" Kevin MacLeod (incompetech.com) Licensed under Creative Commons: By Attribution 4.0 License"
+  },
+  "inspired": {
+    "license": "CC-BY 4.0",
+    "commercial_ok": true,
+    "attribution_required": true,
+    "attribution": "\"Inspired\" Kevin MacLeod (incompetech.com) Licensed under Creative Commons: By Attribution 4.0 License"
+  },
+  "lobby_time": {
+    "license": "CC-BY 4.0",
+    "commercial_ok": true,
+    "attribution_required": true,
+    "attribution": "\"Lobby Time\" Kevin MacLeod (incompetech.com) Licensed under Creative Commons: By Attribution 4.0 License"
+  },
+  "fuzzball_parade": {
+    "license": "CC-BY 4.0",
+    "commercial_ok": true,
+    "attribution_required": true,
+    "attribution": "\"Fuzzball Parade\" Kevin MacLeod (incompetech.com) Licensed under Creative Commons: By Attribution 4.0 License"
+  },
+  "ghostpocalypse_7": {
+    "license": "CC-BY 4.0",
+    "commercial_ok": true,
+    "attribution_required": true,
+    "attribution": "\"Ghostpocalypse - 7 Master\" Kevin MacLeod (incompetech.com) Licensed under Creative Commons: By Attribution 4.0 License"
   }
 }
