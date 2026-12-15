@@ -32,6 +32,7 @@ from clipper.health import check_groq_health, check_gemini_health
 from clipper.llm import get_llm_router
 from clipper import strip_emojis
 from clipper.editor_routes import router as long_form_router
+from clipper.custom_clip_routes import router as custom_clip_router
 
 try:
     from dotenv import load_dotenv
@@ -66,6 +67,7 @@ app.mount("/promo-assets", StaticFiles(directory=promo_assets_dir, html=False), 
 
 
 app.include_router(long_form_router)
+app.include_router(custom_clip_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -494,6 +496,8 @@ def run_pipeline_thread(payload: Dict[str, Any]):
         config["effects"]["white_flash"] = bool(payload.get("effects_flash", True))
         config["effects"]["progress_bar"] = bool(payload.get("effects_progress", True))
         config["effects"]["vignette"] = bool(payload.get("effects_vignette", True))
+        if isinstance(payload.get("effects_config"), dict):
+            config["effects"].update(payload["effects_config"])
         config["camera"]["hook_zoom"] = float(payload.get("hook_zoom", 1.12))
         
         # Architecture & Model Engine Selection (Groq Cloud -> Gemini -> Heuristic Fallback)
@@ -1055,6 +1059,202 @@ async def get_video_frame(path: str, timestamp: float = 2.0):
             "X-Detected-Cam-Box": json.dumps(detected_box) if detected_box else "null"
         }
     )
+
+@app.get("/api/effects/catalog")
+async def get_effects_catalog():
+    """Return available VFX, SFX, and mood preset definitions."""
+    from .effects_engine import EFFECT_CATALOG
+    from .effects_planner import EVENT_PRESETS
+    from .sfx import get_sfx_catalog
+    return {
+        "vfx": EFFECT_CATALOG,
+        "sfx": get_sfx_catalog(BASE_DIR),
+        "presets": list(EVENT_PRESETS.keys()),
+    }
+
+
+@app.api_route("/api/sfx/{filename}", methods=["GET", "HEAD"])
+async def stream_sfx_clip(filename: str):
+    """Stream procedural CC0 SFX WAVs for UI preview."""
+    from .sfx import ensure_sfx_library
+    sfx_dir = ensure_sfx_library(BASE_DIR)
+    safe_name = Path(filename).name
+    sfx_path = sfx_dir / safe_name
+    if not sfx_path.exists():
+        raise HTTPException(status_code=404, detail="SFX file not found")
+    return FileResponse(sfx_path, media_type="audio/wav")
+
+
+def _build_sample_preview_frame() -> np.ndarray:
+    """Create a synthetic 640x360 studio + facecam sample frame when no video is loaded."""
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    for y in range(360):
+        frame[y, :, 0] = int(35 + 35 * (y / 360.0))
+        frame[y, :, 1] = int(28 + 22 * (y / 360.0))
+        frame[y, :, 2] = int(42 + 48 * (y / 360.0))
+    # Simulated gameplay grid
+    for x in range(0, 640, 40):
+        cv2.line(frame, (x, 0), (x, 360), (60, 55, 75), 1)
+    for y in range(0, 360, 40):
+        cv2.line(frame, (0, y), (640, y), (60, 55, 75), 1)
+    # Simulated facecam box (top-right)
+    cv2.rectangle(frame, (40, 40), (260, 220), (45, 50, 62), -1)
+    cv2.circle(frame, (150, 118), 42, (175, 195, 225), -1)
+    cv2.circle(frame, (135, 110), 6, (30, 30, 35), -1)
+    cv2.circle(frame, (165, 110), 6, (30, 30, 35), -1)
+    cv2.ellipse(frame, (150, 132), (16, 8), 0, 0, 180, (40, 40, 55), 2)
+    cv2.ellipse(frame, (150, 200), (55, 32), 0, 180, 360, (95, 110, 145), -1)
+    cv2.putText(frame, "FACECAM", (52, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 212, 255), 1)
+    return frame
+
+
+@app.post("/api/effects/preview")
+async def preview_effect_frame(payload: Dict[str, Any]):
+    """Render a live JPEG preview of a VFX on the user's video/facecam or a sample frame."""
+    from .effects_engine import render_effect_sample_preview
+
+    effect_id = str(payload.get("effect_id") or "zoom_in")
+    target_scope = str(payload.get("target_scope") or "facecam")
+    intensity = float(payload.get("intensity", 0.85))
+    timestamp = float(payload.get("timestamp", 5.0))
+    raw_path = str(payload.get("video_path") or "").strip().strip('"').strip("'")
+    raw_cam_box = payload.get("cam_box")
+
+    frame = None
+    cam_box = None
+    if isinstance(raw_cam_box, list) and len(raw_cam_box) == 4:
+        cam_box = tuple(int(v) for v in raw_cam_box)
+
+    if raw_path:
+        v_path = Path(raw_path)
+        if not v_path.exists():
+            cand = (BASE_DIR / "uploads" / v_path.name).resolve()
+            if cand.exists():
+                v_path = cand
+        if v_path.exists():
+            cap = cv2.VideoCapture(str(v_path))
+            if cap.isOpened():
+                fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+                cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(timestamp * fps)))
+                ret, f = cap.read()
+                if ret and f is not None:
+                    frame = f
+                cap.release()
+
+    if frame is None:
+        frame = _build_sample_preview_frame()
+        if cam_box is None:
+            cam_box = (40, 40, 220, 180)
+    elif cam_box is None and target_scope == "facecam":
+        h, w = frame.shape[:2]
+        cam_box = (int(w * 0.25), int(h * 0.15), int(w * 0.5), int(h * 0.55))
+
+    rendered, face_detected = render_effect_sample_preview(
+        frame,
+        effect_id=effect_id,
+        target_scope=target_scope,
+        cam_box=cam_box,
+        intensity=intensity,
+        progress=float(payload.get("progress", 0.45)),
+        frame_idx=int(payload.get("frame_idx", 12)),
+    )
+    # Resize for fast UI preview
+    rh, rw = rendered.shape[:2]
+    if rw > 720:
+        scale = 720.0 / rw
+        rendered = cv2.resize(rendered, (720, int(rh * scale)), interpolation=cv2.INTER_AREA)
+
+    ok, buf = cv2.imencode(".jpg", rendered, [cv2.IMWRITE_JPEG_QUALITY, 86])
+    if not ok:
+        raise HTTPException(status_code=500, detail="Failed to encode effect preview")
+    return Response(
+        content=buf.tobytes(),
+        media_type="image/jpeg",
+        headers={"X-Face-Detected": "true" if face_detected else "false"},
+    )
+
+
+@app.post("/api/effects/preview-sequence")
+async def preview_effect_sequence(payload: Dict[str, Any]):
+    """Render an 8-frame animated preview sequence (or live webcam+gameplay composite) as base64 JPEGs."""
+    import base64
+    from .effects_engine import render_effect_sample_preview
+
+    effect_id = str(payload.get("effect_id") or "zoom_in")
+    target_scope = str(payload.get("target_scope") or "facecam")
+    intensity = float(payload.get("intensity", 0.85))
+    timestamp = float(payload.get("timestamp", 5.0))
+    raw_path = str(payload.get("video_path") or "").strip().strip('"').strip("'")
+    raw_cam_box = payload.get("cam_box")
+    webcam_b64 = payload.get("webcam_data_url")
+
+    frame = None
+    cam_box = tuple(int(v) for v in raw_cam_box) if isinstance(raw_cam_box, list) and len(raw_cam_box) == 4 else None
+
+    if webcam_b64 and isinstance(webcam_b64, str) and "," in webcam_b64:
+        try:
+            raw_bytes = base64.b64decode(webcam_b64.split(",", 1)[1])
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            wb_img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if wb_img is not None:
+                # Build a 640x360 gameplay+webcam composite with live webcam on top-left
+                base = _build_sample_preview_frame()
+                wb_resized = cv2.resize(wb_img, (220, 180), interpolation=cv2.INTER_AREA)
+                base[40:220, 40:260] = wb_resized
+                frame = base
+                cam_box = (40, 40, 220, 180)
+        except Exception:
+            frame = None
+
+    if frame is None and raw_path:
+        v_path = Path(raw_path)
+        if not v_path.exists():
+            cand = (BASE_DIR / "uploads" / v_path.name).resolve()
+            if cand.exists():
+                v_path = cand
+        if v_path.exists():
+            cap = cv2.VideoCapture(str(v_path))
+            if cap.isOpened():
+                fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+                cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(timestamp * fps)))
+                ret, f = cap.read()
+                if ret and f is not None:
+                    frame = f
+                cap.release()
+
+    if frame is None:
+        frame = _build_sample_preview_frame()
+        if cam_box is None:
+            cam_box = (40, 40, 220, 180)
+    elif cam_box is None and target_scope == "facecam":
+        h, w = frame.shape[:2]
+        cam_box = (int(w * 0.25), int(h * 0.15), int(w * 0.5), int(h * 0.55))
+
+    frames_out: List[str] = []
+    face_detected_any = False
+    num_steps = 8
+    for i in range(num_steps):
+        prog = i / float(num_steps - 1)
+        rendered, fdet = render_effect_sample_preview(
+            frame,
+            effect_id=effect_id,
+            target_scope=target_scope,
+            cam_box=cam_box,
+            intensity=intensity,
+            progress=prog,
+            frame_idx=i * 3,
+        )
+        if fdet:
+            face_detected_any = True
+        rh, rw = rendered.shape[:2]
+        if rw > 640:
+            rendered = cv2.resize(rendered, (640, int(rh * (640.0 / rw))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", rendered, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            frames_out.append("data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii"))
+
+    return {"frames": frames_out, "face_detected": face_detected_any}
+
 
 @app.post("/api/youtube/prepare")
 async def prepare_youtube_short(payload: Dict[str, Any]):

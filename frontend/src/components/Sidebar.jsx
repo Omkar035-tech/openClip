@@ -8,7 +8,8 @@ import {
   Music, 
   Share2, 
   Settings as SettingsIcon,
-  Zap
+  Zap,
+  Scissors
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 
@@ -23,6 +24,7 @@ export function Sidebar({
 }) {
   const navItems = [
     { id: 'shorts', label: 'Shorts Studio', icon: Film, primary: true },
+    { id: 'custom', label: 'Custom Clipper', icon: Scissors, primary: true },
     { id: 'longform', label: 'Long-Form Studio', icon: Video, primary: true },
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'projects', label: 'Projects', icon: FolderKanban, action: onOpenProjectsModal },

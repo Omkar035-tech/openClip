@@ -1,0 +1,84 @@
+{
+  "sfx": [
+    {
+      "id": "whoosh_fast",
+      "title": "Fast Whoosh",
+      "category": "transition",
+      "moods": [
+        "hype",
+        "transition",
+        "reveal"
+      ],
+      "duration": 0.65,
+      "description": "Aerodynamic bandpass sweep for zooms and quick cuts."
+    },
+    {
+      "id": "impact_boom",
+      "title": "Hype Bass Drop",
+      "category": "impact",
+      "moods": [
+        "hype",
+        "climax"
+      ],
+      "duration": 1.1,
+      "description": "Sub-bass pitch drop with sharp transient punch."
+    },
+    {
+      "id": "riser_tension",
+      "title": "Suspense Riser",
+      "category": "riser",
+      "moods": [
+        "horror",
+        "suspense",
+        "hype"
+      ],
+      "duration": 1.6,
+      "description": "Exponential pitch swell and gated noise build-up."
+    },
+    {
+      "id": "horror_sting",
+      "title": "Horror Sting",
+      "category": "horror",
+      "moods": [
+        "horror",
+        "scare"
+      ],
+      "duration": 0.85,
+      "description": "Dissonant metallic cluster with sub-thud for jump scares."
+    },
+    {
+      "id": "glitch_zap",
+      "title": "Digital Glitch Zap",
+      "category": "glitch",
+      "moods": [
+        "horror",
+        "glitch",
+        "hype"
+      ],
+      "duration": 0.45,
+      "description": "Bit-crushed static burst and frequency-modulated zap."
+    },
+    {
+      "id": "pop_reveal",
+      "title": "Magnify Pop",
+      "category": "ui_pop",
+      "moods": [
+        "reveal",
+        "detail"
+      ],
+      "duration": 0.3,
+      "description": "Crisp resonant pop for magnifying lens and detail callouts."
+    },
+    {
+      "id": "heartbeat_pulse",
+      "title": "Heartbeat Pulse",
+      "category": "horror",
+      "moods": [
+        "horror",
+        "suspense"
+      ],
+      "duration": 1.2,
+      "description": "Low-end double-thump pulse for tense moments."
+    }
+  ]
+}

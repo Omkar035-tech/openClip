@@ -2,6 +2,7 @@ import * as React from "react"
 import { Header } from "@/components/Header"
 import { Sidebar } from "@/components/Sidebar"
 import { ShortsStudio } from "@/components/ShortsStudio"
+import { CustomClipper } from "@/components/CustomClipper"
 import { LongFormStudio } from "@/components/LongFormStudio"
 import { 
   NewProjectModal, 
@@ -11,6 +12,7 @@ import {
   SettingsSidebar 
 } from "@/components/Modals"
 import { PromoPlaygroundModal, DEFAULT_PROMO_CONFIG } from "@/components/PromoPlaygroundModal"
+import { DEFAULT_EFFECTS_CONFIG } from "@/components/EffectsStudioSection"
 import { loadPromoConfigFromIDB, savePromoConfigToIDB } from "@/lib/promoStorage"
 
 export default function App() {
@@ -63,6 +65,7 @@ export default function App() {
   const [fxFlash, setFxFlash] = React.useState(true)
   const [fxProgress, setFxProgress] = React.useState(true)
   const [fxZoom, setFxZoom] = React.useState(true)
+  const [effectsConfig, setEffectsConfig] = React.useState(DEFAULT_EFFECTS_CONFIG)
 
   // Social Promos Overlay State (persisted to IndexedDB)
   const [promoConfig, setPromoConfigState] = React.useState(DEFAULT_PROMO_CONFIG)
@@ -291,6 +294,7 @@ export default function App() {
       effects_flash: fxFlash,
       effects_progress: fxProgress,
       hook_zoom: fxZoom ? 1.12 : 1.0,
+      effects_config: effectsConfig,
       promo_config: promoConfig
     }
 
@@ -375,11 +379,74 @@ export default function App() {
           setSearchQuery={setSearchQuery}
         />
 
-        {/* Studio Body: Shorts Studio or Long-Form Studio */}
+        {/* Studio Body: Shorts Studio, Custom Clipper, or Long-Form Studio */}
         {activeTab === 'longform' ? (
           <LongFormStudio
             onOpenNewProject={() => setIsNewProjectOpen(true)}
             onOpenCaptionPlayground={() => setIsCaptionPlaygroundOpen(true)}
+          />
+        ) : activeTab === 'custom' ? (
+          <CustomClipper
+            videoPath={videoPath}
+            setVideoPath={setVideoPath}
+            sourceFileName={sourceFileName}
+            setSourceFileName={setSourceFileName}
+            onOpenLocalVideos={() => setIsLocalVideosOpen(true)}
+            aspectRatio={aspectRatio}
+            setAspectRatio={setAspectRatio}
+            fallbackLayout={fallbackLayout}
+            setFallbackLayout={setFallbackLayout}
+            webcamSplit={webcamSplit}
+            setWebcamSplit={setWebcamSplit}
+            camPlacement={camPlacement}
+            setCamPlacement={setCamPlacement}
+            streamerMode={streamerMode}
+            setStreamerMode={setStreamerMode}
+            manualCamBox={manualCamBox}
+            setManualCamBox={setManualCamBox}
+            manualGameBox={manualGameBox}
+            setManualGameBox={setManualGameBox}
+            availableFonts={availableFonts}
+            fontFamily={fontFamily}
+            setFontFamily={setFontFamily}
+            fontSize={fontSize}
+            setFontSize={setFontSize}
+            primaryColor={primaryColor}
+            setPrimaryColor={setPrimaryColor}
+            activeColor={activeColor}
+            setActiveColor={setActiveColor}
+            emphasisColor={emphasisColor}
+            setEmphasisColor={setEmphasisColor}
+            strokeColor={strokeColor}
+            setStrokeColor={setStrokeColor}
+            rotationAngle={rotationAngle}
+            setRotationAngle={setRotationAngle}
+            randomFlip={randomFlip}
+            setRandomFlip={setRandomFlip}
+            bgMode={bgMode}
+            setBgMode={setBgMode}
+            strokeWidth={strokeWidth}
+            setStrokeWidth={setStrokeWidth}
+            autoEmphasis={autoEmphasis}
+            setAutoEmphasis={setAutoEmphasis}
+            ostSelect={ostSelect}
+            setOstSelect={setOstSelect}
+            musicLevel={musicLevel}
+            setMusicLevel={setMusicLevel}
+            fxFlash={fxFlash}
+            setFxFlash={setFxFlash}
+            fxProgress={fxProgress}
+            setFxProgress={setFxProgress}
+            fxZoom={fxZoom}
+            setFxZoom={setFxZoom}
+            effectsConfig={effectsConfig}
+            setEffectsConfig={setEffectsConfig}
+            promoConfig={promoConfig}
+            setPromoConfig={setPromoConfig}
+            onOpenCaptionPlayground={() => setIsCaptionPlaygroundOpen(true)}
+            onOpenPromoPlayground={() => setIsPromoPlaygroundOpen(true)}
+            galleryProjects={galleryProjects}
+            onRefreshGallery={loadGallery}
           />
         ) : (
           <ShortsStudio
@@ -441,6 +508,8 @@ export default function App() {
             setFxProgress={setFxProgress}
             fxZoom={fxZoom}
             setFxZoom={setFxZoom}
+            effectsConfig={effectsConfig}
+            setEffectsConfig={setEffectsConfig}
             onTriggerClipping={triggerClipping}
             onStopClipping={stopClipping}
             generationState={generationState}

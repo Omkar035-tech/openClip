@@ -31,6 +31,7 @@ import {
   fontFileToCssFamily,
   DEFAULT_PROMO_CONFIG
 } from "@/components/PromoPlaygroundModal"
+import { EffectsStudioSection, DEFAULT_EFFECTS_CONFIG } from "@/components/EffectsStudioSection"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -99,6 +100,8 @@ export function ShortsStudio({
   setFxProgress,
   fxZoom,
   setFxZoom,
+  effectsConfig = DEFAULT_EFFECTS_CONFIG,
+  setEffectsConfig,
   onTriggerClipping,
   onStopClipping,
   generationState,
@@ -1526,6 +1529,14 @@ export function ShortsStudio({
               </label>
             </div>
           </div>
+
+          {/* 4b. Dedicated AI Keyframe Effects & SFX Section */}
+          <EffectsStudioSection
+            effectsConfig={effectsConfig}
+            setEffectsConfig={setEffectsConfig}
+            videoPath={videoPath}
+            manualCamBox={manualCamBox}
+          />
 
           {/* 5. Social Promos Overlay */}
           <div className="p-3 rounded-2xl bg-[var(--color-card)] border border-[var(--color-line)] shadow-sm space-y-2.5">

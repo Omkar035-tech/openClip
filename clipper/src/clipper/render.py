@@ -15,6 +15,9 @@ from .promos import PromoRenderer
 from .music import select_track_for_clip, get_track_by_id
 from .mix import mix_audio_track
 from .hardware import get_h264_encoder_params
+from .effects_planner import plan_clip_effects
+from .effects_engine import apply_timeline_effects_to_region
+from .sfx import resolve_sfx_path
 
 def render_short_clip(
     video_path: str,
@@ -211,8 +214,11 @@ def render_short_clip(
     phrases = chunk_words(words, max_words=config.get("captions", {}).get("max_words_per_phrase", 3))
     promo_renderer = PromoRenderer(config.get("promos"))
     
-    # 5. Virtual camera & effects
+    # 5. Virtual camera & automated keyframe effects
     camera = VirtualCamera(config)
+    effect_events = plan_clip_effects(t_start, duration, words, config.get("effects"), video_path=video_path)
+    if effect_events:
+        print(f"[{clip_id_str.upper()}] Planned {len(effect_events)} automated VFX/SFX keyframe event(s).")
     
     # 6. Pipe frames directly to ffmpeg with user-selectable hardware encoder (NVENC / VideoToolbox / libx264)
     temp_raw_video = temp_dir / "raw_video.mp4"
@@ -277,9 +283,27 @@ def render_short_clip(
         zoom = camera.get_zoom_at(cur_t_rel, is_punchline)
         
         if layout_mode == "streamer_split" and split_tracker:
-            resized = split_tracker.composite_streamer_frame(frame, streamer_cam_box, target_w, target_h)
+            frame_for_split = frame
+            if streamer_cam_box and effect_events:
+                cx1, cy1, cw, ch = streamer_cam_box
+                cx1 = max(0, min(src_w - 2, int(cx1)))
+                cy1 = max(0, min(src_h - 2, int(cy1)))
+                cw = max(16, min(src_w - cx1, int(cw)))
+                ch = max(16, min(src_h - cy1, int(ch)))
+                cam_roi = frame[cy1:cy1 + ch, cx1:cx1 + cw]
+                fx_cam_roi = apply_timeline_effects_to_region(
+                    cam_roi, cur_t_rel, out_idx, effect_events, "facecam", center=(cw // 2, ch // 2)
+                )
+                if fx_cam_roi is not cam_roi:
+                    frame_for_split = frame.copy()
+                    frame_for_split[cy1:cy1 + ch, cx1:cx1 + cw] = fx_cam_roi
+            resized = split_tracker.composite_streamer_frame(frame_for_split, streamer_cam_box, target_w, target_h)
         elif layout_mode == "landscape":
             resized = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+            if effect_events:
+                resized = apply_timeline_effects_to_region(
+                    resized, cur_t_rel, out_idx, effect_events, "facecam", center=(target_w // 2, int(target_h * 0.45))
+                )
         else:
             cur_crop_w = int(crop_w / zoom)
             cur_crop_h = int(crop_h / zoom)
@@ -299,6 +323,15 @@ def render_short_clip(
             
             cropped = frame[y1:y2, x1:x2]
             resized = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+            if effect_events:
+                resized = apply_timeline_effects_to_region(
+                    resized, cur_t_rel, out_idx, effect_events, "facecam", center=(target_w // 2, int(target_h * 0.42))
+                )
+
+        if effect_events:
+            resized = apply_timeline_effects_to_region(
+                resized, cur_t_rel, out_idx, effect_events, "full_video", center=(target_w // 2, target_h // 2)
+            )
         
         # Apply camera visual effects (flash, progress bar)
         effect_frame = camera.apply_effects(resized, out_idx, out_num_frames)
@@ -349,9 +382,21 @@ def render_short_clip(
     ]
     subprocess.run(cmd_extract, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     
-    # 8. Mix voice + music with sidechain ducking & mastering
+    # 8. Mix voice + music + scheduled SFX with sidechain ducking & mastering
     temp_mixed_audio = temp_dir / "mixed_master.wav"
-    mix_audio_track(str(temp_voice), music_file, str(temp_mixed_audio), duration, config)
+    base_dir = Path(__file__).resolve().parent.parent.parent
+    scheduled_sfx: List[Dict[str, Any]] = []
+    for ev in effect_events:
+        ev_start = float(ev.get("start_sec", 0.0))
+        for s in ev.get("sfx", []):
+            sfx_path = resolve_sfx_path(base_dir, str(s.get("sfx_id", "")))
+            if sfx_path:
+                scheduled_sfx.append({
+                    "path": str(sfx_path),
+                    "offset_sec": ev_start + float(s.get("offset_sec", 0.0)),
+                    "gain_db": float(s.get("gain_db", -5.0)),
+                })
+    mix_audio_track(str(temp_voice), music_file, str(temp_mixed_audio), duration, config, sfx_events=scheduled_sfx)
     t_audio_sec = time.perf_counter() - t_audio_start
     print(f"[TIMING] [{clip_id_str.upper()}] Audio extract + mix: {t_audio_sec:.2f}s")
     
