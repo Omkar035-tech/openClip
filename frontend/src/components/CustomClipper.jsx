@@ -12,7 +12,8 @@ import {
   Check,
   Repeat,
   Clock,
-  Edit3
+  Edit3,
+  Activity
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -22,6 +23,8 @@ import { Switch } from "@/components/ui/switch"
 import { Progress } from "@/components/ui/progress"
 import { StudioConfigPanel } from "@/components/StudioConfigPanel"
 import { NleTimelineEditor } from "@/components/NleTimelineEditor"
+import { EnergyTimelineGraph } from "@/components/EnergyTimelineGraph"
+import { AdvancedVideoEditor } from "@/components/editor/AdvancedVideoEditor"
 
 function formatTime(sec) {
   const s = Math.max(0, Number(sec) || 0)
@@ -98,8 +101,25 @@ export function CustomClipper({
   const timelineRef = React.useRef(null)
   const pollRef = React.useRef(null)
   const [previewLayoutMode, setPreviewLayoutMode] = React.useState("output") // "output" | "source"
+  const [editorMode, setEditorMode] = React.useState("quick") // "quick" | "advanced"
   const [nleCaptions, setNleCaptions] = React.useState([])
   const [nleSfx, setNleSfx] = React.useState([])
+  const [showEnergyTimeline, setShowEnergyTimeline] = React.useState(() => {
+    try {
+      return sessionStorage.getItem("openclip_energy_timeline") === "true"
+    } catch {
+      return false
+    }
+  })
+
+  const handleToggleEnergyTimeline = (checked) => {
+    setShowEnergyTimeline(checked)
+    try {
+      sessionStorage.setItem("openclip_energy_timeline", checked ? "true" : "false")
+    } catch {
+      /* ignore */
+    }
+  }
 
   const [duration, setDuration] = React.useState(0)
   const [currentTime, setCurrentTime] = React.useState(0)
@@ -715,13 +735,53 @@ export function CustomClipper({
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 bg-[var(--color-surface)] p-1 rounded-lg border border-[var(--color-line)]">
+            <button
+              type="button"
+              onClick={() => setEditorMode("quick")}
+              className={`px-3 py-1 rounded-md text-xs font-semibold transition ${
+                editorMode === "quick"
+                  ? "bg-[var(--color-accent)] text-black shadow-sm"
+                  : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+              }`}
+            >
+              Quick Clip
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditorMode("advanced")}
+              className={`px-3 py-1 rounded-md text-xs font-semibold transition ${
+                editorMode === "advanced"
+                  ? "bg-[var(--color-accent)] text-black shadow-sm"
+                  : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+              }`}
+            >
+              Advanced Editor
+            </button>
+          </div>
           <Button variant="outline" size="sm" onClick={onOpenLocalVideos}>
             <Folder className="w-4 h-4 mr-2" />
             {sourceFileName ? `Source: ${sourceFileName}` : "Select Source Video"}
           </Button>
         </div>
       </div>
+
+      {editorMode === "advanced" ? (
+        <AdvancedVideoEditor
+          initialVideoPath={videoPath}
+          initialSourceName={sourceFileName}
+          initialAspectRatio={aspectRatio}
+          initialSelStart={selStart}
+          initialSelEnd={selEnd}
+          initialDuration={duration}
+          initialCaptions={nleCaptions}
+          initialEffects={effectsConfig?.manual_effects || []}
+          showEnergyTimeline={showEnergyTimeline}
+          onToggleEnergyTimeline={handleToggleEnergyTimeline}
+        />
+      ) : (
+        <>
 
       {/* Main Grid: Studio Config (Left 3) + Video Trimmer (Center 5) + Queue & Render Controls (Right 4) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
@@ -872,6 +932,18 @@ export function CustomClipper({
                   </div>
                 </div>
 
+                {/* Optional Hype & Idle Energy Timeline Layer */}
+                {showEnergyTimeline && (
+                  <EnergyTimelineGraph
+                    videoPath={videoPath}
+                    duration={duration}
+                    currentTime={currentTime}
+                    selStart={selStart}
+                    selEnd={selEnd}
+                    onSeek={seekTo}
+                  />
+                )}
+
                 {/* Interactive Dual-Handle Range Scrubber */}
                 <div className="space-y-2">
                   <div
@@ -900,10 +972,10 @@ export function CustomClipper({
                         setDraggingHandle("start")
                       }}
                       title="Drag Start (In)"
-                      className="absolute top-0 bottom-0 w-3 -ml-1.5 bg-[var(--color-accent)] cursor-ew-resize flex items-center justify-center z-10"
+                      className="absolute top-0 bottom-0 w-1.5 -ml-[3px] bg-[var(--color-accent)] hover:w-2 hover:-ml-1 transition-all cursor-ew-resize flex items-center justify-center z-10"
                       style={{ left: `${startPct}%` }}
                     >
-                      <span className="w-0.5 h-4 bg-white rounded" />
+                      <span className="w-px h-3.5 bg-white/90 rounded" />
                     </div>
 
                     {/* End Handle */}
@@ -913,10 +985,10 @@ export function CustomClipper({
                         setDraggingHandle("end")
                       }}
                       title="Drag End (Out)"
-                      className="absolute top-0 bottom-0 w-3 -ml-1.5 bg-[var(--color-accent)] cursor-ew-resize flex items-center justify-center z-10"
+                      className="absolute top-0 bottom-0 w-1.5 -ml-[3px] bg-[var(--color-accent)] hover:w-2 hover:-ml-1 transition-all cursor-ew-resize flex items-center justify-center z-10"
                       style={{ left: `${endPct}%` }}
                     >
-                      <span className="w-0.5 h-4 bg-white rounded" />
+                      <span className="w-px h-3.5 bg-white/90 rounded" />
                     </div>
 
                     {/* Playhead */}
@@ -956,10 +1028,20 @@ export function CustomClipper({
                       </Button>
                     </div>
 
-                    <Badge variant="secondary" className="font-mono text-xs">
-                      <Clock className="w-3 h-3 mr-1" />
-                      Selected: {selDuration.toFixed(1)}s
-                    </Badge>
+                    <div className="flex items-center gap-2">
+                      <label className="flex items-center gap-1.5 px-2 py-1 rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] text-[11px] font-medium cursor-pointer select-none">
+                        <Activity className="w-3.5 h-3.5 text-[var(--color-accent)]" />
+                        <span>Energy Timeline</span>
+                        <Switch
+                          checked={showEnergyTimeline}
+                          onCheckedChange={handleToggleEnergyTimeline}
+                        />
+                      </label>
+                      <Badge variant="secondary" className="font-mono text-xs">
+                        <Clock className="w-3 h-3 mr-1" />
+                        Selected: {selDuration.toFixed(1)}s
+                      </Badge>
+                    </div>
                   </div>
                 </div>
 
@@ -1240,6 +1322,8 @@ export function CustomClipper({
             ))}
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   )

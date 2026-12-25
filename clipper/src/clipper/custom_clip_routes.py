@@ -1,17 +1,27 @@
 """FastAPI routes for the Custom Clipper (manual moment selection & trimming)."""
 
 import json
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List
 
+import numpy as np
 import yaml
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 
 from clipper import strip_emojis
 from clipper.custom_clip import run_custom_clip_pipeline, resolve_source_video
+from clipper.custom_nle_export import (
+    delete_nle_project,
+    list_nle_projects,
+    load_nle_project,
+    run_nle_export_pipeline,
+    save_nle_project,
+)
 from clipper.cache import CacheManager, compute_file_hash
 from clipper.transcribe import transcribe_video
 from clipper.captions import chunk_words
@@ -30,6 +40,17 @@ custom_clip_state: Dict[str, Any] = {
     "error_message": None,
 }
 custom_cancel_event = threading.Event()
+
+nle_export_state: Dict[str, Any] = {
+    "status": "idle",
+    "stage": "Ready to export",
+    "progress": 0,
+    "logs": [],
+    "output_url": None,
+    "output_path": None,
+    "error_message": None,
+}
+nle_cancel_event = threading.Event()
 
 
 def _load_config() -> dict:
@@ -190,6 +211,62 @@ async def analyze_nle_timeline(payload: Dict[str, Any]):
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+@router.post("/energy-timeline")
+async def get_energy_timeline(payload: Dict[str, Any]):
+    """Compute smoothed 0-100 voice energy curve (Idle/Normal/Hype) across the full source video."""
+    try:
+        v_path = resolve_source_video(payload.get("video_path", ""), BASE_DIR)
+        num_points = max(60, min(300, int(payload.get("num_points", 180))))
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", str(v_path),
+            "-vn", "-ac", "1", "-ar", "8000",
+            "-f", "s16le", "-",
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+        if proc.returncode != 0 or not proc.stdout:
+            raise HTTPException(status_code=422, detail="Could not extract audio stream for energy analysis.")
+
+        pcm = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+        total_samples = len(pcm)
+        duration = total_samples / 8000.0
+        if total_samples < 800:
+            return {"duration": round(duration, 2), "source": "audio_rms", "points": []}
+
+        step = max(1, total_samples // num_points)
+        usable = (total_samples // step) * step
+        buckets = pcm[:usable].reshape(-1, step)
+        rms = np.sqrt(np.mean(buckets ** 2, axis=1) + 1e-10)
+
+        # Smooth with a 5-point triangular/Gaussian-like kernel to prevent noisy spikes
+        kernel = np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float32)
+        if len(rms) >= 5:
+            rms = np.convolve(rms, kernel, mode="same")
+
+        p5 = float(np.percentile(rms, 5))
+        p95 = float(np.percentile(rms, 96))
+        span = max(1e-4, p95 - p5)
+
+        points: List[Dict[str, Any]] = []
+        n_pts = len(rms)
+        for i, val in enumerate(rms):
+            score = int(round(max(0.0, min(100.0, ((float(val) - p5) / span) * 100.0))))
+            label = "Hype" if score >= 66 else ("Normal" if score >= 31 else "Idle")
+            t_sec = (i / max(1, n_pts - 1)) * duration
+            points.append({
+                "t": round(t_sec, 2),
+                "score": score,
+                "label": label,
+            })
+
+        return {"duration": round(duration, 2), "source": "audio_rms", "points": points}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 @router.get("/project-clips")
 async def list_project_manifests(folder: str):
     """List rendered clips and their source_start/source_end for manual editing."""
@@ -221,3 +298,124 @@ async def list_project_manifests(folder: str):
         })
 
     return {"folder": folder, "clips": items}
+
+
+
+def _log_nle_event(message: str) -> None:
+    timestamp = time.strftime("%H:%M:%S")
+    safe_msg = strip_emojis(str(message))
+    entry = f"[{timestamp}] {safe_msg}"
+    nle_export_state["logs"].append(entry)
+    if len(nle_export_state["logs"]) > 100:
+        nle_export_state["logs"] = nle_export_state["logs"][-100:]
+
+
+@router.post("/nle/projects")
+async def save_nle_project_route(payload: Dict[str, Any]):
+    """Save or auto-save an NLE EditorProject JSON to disk."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Project payload must be a JSON object.")
+    meta = save_nle_project(BASE_DIR, payload)
+    return {"success": True, **meta}
+
+
+@router.get("/nle/projects")
+async def list_nle_projects_route():
+    """List saved NLE projects."""
+    return {"projects": list_nle_projects(BASE_DIR)}
+
+
+@router.get("/nle/projects/{project_id}")
+async def load_nle_project_route(project_id: str):
+    """Restore a saved NLE project by ID."""
+    proj = load_nle_project(BASE_DIR, project_id)
+    if proj is None:
+        raise HTTPException(status_code=404, detail="NLE project not found.")
+    return proj
+
+
+@router.delete("/nle/projects/{project_id}")
+async def delete_nle_project_route(project_id: str):
+    """Delete a saved NLE project."""
+    ok = delete_nle_project(BASE_DIR, project_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="NLE project not found.")
+    return {"success": True}
+
+
+@router.post("/nle/upload-media")
+async def upload_nle_media(file: UploadFile = File(...)):
+    """Import a video, audio, or image asset into `uploads/nle_media/`."""
+    media_dir = BASE_DIR / "uploads" / "nle_media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(file.filename or "asset.bin").name
+    dest = media_dir / f"{int(time.time())}_{safe_name}"
+    with open(dest, "wb") as f:
+        while chunk := await file.read(1024 * 1024):
+            f.write(chunk)
+    ext = dest.suffix.lower()
+    kind = "audio" if ext in (".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac") else (
+        "image" if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif") else "video"
+    )
+    return {
+        "id": f"asset_{int(time.time() * 1000)}",
+        "name": safe_name,
+        "type": kind,
+        "path": str(dest),
+        "stream_url": f"/api/custom-clips/nle/media-stream?path={dest.name}",
+    }
+
+
+@router.api_route("/nle/media-stream", methods=["GET", "HEAD"])
+async def stream_nle_media(path: str):
+    """Stream an imported NLE media asset."""
+    safe_name = Path(path).name
+    cand = (BASE_DIR / "uploads" / "nle_media" / safe_name).resolve()
+    if not cand.exists():
+        cand2 = (BASE_DIR / "uploads" / safe_name).resolve()
+        if cand2.exists():
+            cand = cand2
+    if not cand.exists():
+        raise HTTPException(status_code=404, detail="Media asset not found.")
+    return FileResponse(cand)
+
+
+@router.post("/nle/export")
+async def start_nle_export(payload: Dict[str, Any]):
+    """Start multi-track NLE export & video concatenation."""
+    if nle_export_state["status"] == "processing":
+        raise HTTPException(status_code=400, detail="An NLE export is already in progress.")
+    project = payload.get("project")
+    if not isinstance(project, dict) or not project.get("tracks"):
+        raise HTTPException(status_code=400, detail="Valid NLE project with tracks is required.")
+
+    nle_cancel_event.clear()
+    nle_export_state["status"] = "processing"
+    nle_export_state["stage"] = "Initializing NLE export..."
+    nle_export_state["progress"] = 5
+    nle_export_state["logs"] = []
+    nle_export_state["output_url"] = None
+    nle_export_state["output_path"] = None
+    nle_export_state["error_message"] = None
+
+    thread = threading.Thread(
+        target=run_nle_export_pipeline,
+        args=(payload, BASE_DIR, nle_export_state, nle_cancel_event, _log_nle_event),
+        daemon=True,
+    )
+    thread.start()
+    return {"success": True, "message": "NLE export started."}
+
+
+@router.get("/nle/export-status")
+async def get_nle_export_status():
+    return nle_export_state
+
+
+@router.post("/nle/export-stop")
+async def stop_nle_export():
+    if nle_export_state["status"] != "processing":
+        return {"success": False, "message": "No NLE export is running."}
+    nle_cancel_event.set()
+    nle_export_state["stage"] = "Cancelling NLE export..."
+    return {"success": True}
