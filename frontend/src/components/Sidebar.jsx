@@ -24,7 +24,7 @@ export function Sidebar({
 }) {
   const navItems = [
     { id: 'shorts', label: 'Shorts Studio', icon: Film, primary: true },
-    { id: 'custom', label: 'Custom Clipper', icon: Scissors, primary: true },
+    { id: 'custom', label: 'Custom Editor', icon: Scissors, primary: true },
     { id: 'longform', label: 'Long-Form Studio', icon: Video, primary: true },
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'projects', label: 'Projects', icon: FolderKanban, action: onOpenProjectsModal },
@@ -35,7 +35,7 @@ export function Sidebar({
   ]
 
   return (
-    <aside className="w-56 border-r border-[var(--color-line)] bg-[var(--color-sidebar)] flex flex-col justify-between p-3 shrink-0 select-none z-10">
+    <aside className="w-48 overflow-y-auto border-r border-[var(--color-line)] bg-[var(--color-sidebar)] flex flex-col justify-between p-3 shrink-0 select-none z-10">
       <div className="space-y-4">
         {/* Navigation list */}
         <nav className="space-y-1">
@@ -43,8 +43,14 @@ export function Sidebar({
             const Icon = item.icon
             const isActive = activeTab === item.id
             return (
+              <React.Fragment key={item.id}>
+              {['shorts','dashboard','captions','settings'].includes(item.id) && (
+                <div className="px-3 pt-4 pb-1 text-[10px] font-semibold tracking-widest uppercase text-[var(--color-muted)]">
+                  {{shorts:'Edit',dashboard:'Library',captions:'Tools',settings:'Preferences'}[item.id]}
+                </div>
+              )}
               <button
-                key={item.id}
+                aria-current={isActive ? "page" : undefined}
                 onClick={() => {
                   if (item.action) {
                     item.action()
@@ -52,15 +58,16 @@ export function Sidebar({
                     setActiveTab(item.id)
                   }
                 }}
-                className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-semibold transition text-left ${
+                className={`w-full flex items-center gap-3 px-3 py-2 rounded-md text-xs font-semibold transition text-left ${
                   isActive
-                    ? "bg-[var(--color-accent)] text-white shadow-md shadow-[var(--color-accent-glow)] font-bold"
+                    ? "bg-[var(--color-surface)] text-[var(--color-accent)] font-bold"
                     : "text-[var(--color-muted)] hover:text-[var(--color-text)] hover:bg-[var(--color-surface)]"
                 }`}
               >
-                <Icon className={`w-4 h-4 shrink-0 ${isActive ? "text-white" : ""}`} />
+                <Icon className={`w-4 h-4 shrink-0 ${isActive ? "text-[var(--color-accent)]" : ""}`} />
                 <span>{item.label}</span>
               </button>
+              </React.Fragment>
             )
           })}
         </nav>
@@ -91,7 +98,7 @@ export function Sidebar({
         </div>
 
         {/* Pro Features Upgrade Card */}
-        <div className="p-3 rounded-2xl bg-gradient-to-br from-purple-950/40 to-indigo-950/30 border border-purple-500/30 space-y-2 shadow-sm">
+        <details><summary className="cursor-pointer text-xs text-[var(--color-muted)] p-2">Pro features</summary><div className="p-3 rounded-2xl bg-gradient-to-br from-purple-950/40 to-indigo-950/30 border border-purple-500/30 space-y-2 shadow-sm">
           <div className="flex items-center gap-1.5 text-[var(--color-accent)] text-xs font-bold">
             <Zap className="w-3.5 h-3.5 fill-current" />
             <span>Pro Features</span>
@@ -108,7 +115,7 @@ export function Sidebar({
           </Button>
         </div>
 
-        <div className="text-[9px] text-[var(--color-muted)] text-center font-mono">
+        </details><div className="text-[9px] text-[var(--color-muted)] text-center font-mono">
           v1.0.0 • openClip Studio
         </div>
       </div>

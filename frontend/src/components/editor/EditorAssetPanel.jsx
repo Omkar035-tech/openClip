@@ -54,8 +54,10 @@ export function EditorAssetPanel({
   onAddClipToTimeline,
   onAddAsset,
   playheadSec = 0,
+  tracks = [],
 }) {
   const [tab, setTab] = React.useState("media")
+  const [append, setAppend] = React.useState(true)
   const [query, setQuery] = React.useState("")
   const [vfxList, setVfxList] = React.useState([])
   const [sfxList, setSfxList] = React.useState([])
@@ -83,23 +85,27 @@ export function EditorAssetPanel({
       .catch(() => {})
   }, [])
 
+  const [importStatus, setImportStatus] = React.useState("")
   const handleFileChange = async (e) => {
-    const file = e.target.files?.[0]
-    if (!file) return
+    const files = Array.from(e.target.files)
+    e.target.value = ""
+    const errors = []
+    for (const [index, file] of files.entries()) {
+    setImportStatus(`Importing ${index+1}/${files.length} · ${file.name}`)
     const form = new FormData()
     form.append("file", file)
     try {
       const res = await fetch("/api/custom-clips/nle/upload-media", { method: "POST", body: form })
       if (res.ok) {
         const asset = await res.json()
-        onAddAsset?.(asset)
         onUploadMedia?.(asset)
-      }
+      } else errors.push(file.name)
     } catch {
-      /* ignore */
-    } finally {
-      e.target.value = ""
+      errors.push(file.name)
     }
+    }
+    setImportStatus(errors.length ? "Import failed: " + errors.join(", ") : "")
+
   }
 
   const togglePreviewAudio = (id, url, e) => {
@@ -122,7 +128,12 @@ export function EditorAssetPanel({
   return (
     <div className="rounded-xl bg-[var(--color-card)] border border-[var(--color-line)] flex flex-col h-[540px] overflow-hidden">
       <audio ref={audioRef} onEnded={() => setPlayingId(null)} className="hidden" />
-      <input ref={fileInputRef} type="file" accept="video/*,audio/*,image/*" onChange={handleFileChange} className="hidden" />
+      {importStatus && <p role="status" className="text-xs p-2 break-all">{importStatus}</p>}
+      {tab === "media" && <label className="flex gap-2 p-2 text-xs">
+        <input type="checkbox" checked={append} onChange={event => setAppend(event.target.checked)} />
+        {append ? "Append to track" : "Insert at playhead"}
+      </label>}
+      <input multiple ref={fileInputRef} type="file" accept="video/*,audio/*,image/*" onChange={handleFileChange} className="hidden" />
 
       {/* Tab Strip */}
       <div className="grid grid-cols-3 gap-1 p-1.5 border-b border-[var(--color-line)] bg-[var(--color-surface)]">
@@ -193,10 +204,11 @@ export function EditorAssetPanel({
                         onAddClipToTimeline(targetTrack, {
                           assetId: asset.id,
                           label: asset.name,
-                          timelineStart: playheadSec,
+                          timelineStart: append ? (tracks.find(t => t.id === targetTrack)?.clips || [])
+                            .reduce((end, clip) => Math.max(end, Number(clip.timelineStart) + Number(clip.duration)), 0) : playheadSec,
                           sourceStart: 0,
                           sourceEnd: asset.duration || 10,
-                          duration: Math.min(15, asset.duration || 10),
+                          duration: asset.duration || 10,
                         })
                       }}
                       className="h-6 px-2 text-[10px] shrink-0"

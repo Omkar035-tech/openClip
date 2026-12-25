@@ -335,7 +335,18 @@ export function useNleStore(initialProject) {
     setSaveStatus("saved")
   }, [])
 
-  // Auto-save to localStorage every 8 seconds when unsaved
+  // Flush the latest draft when changing workspaces or closing the window.
+  const latest = React.useRef()
+  React.useEffect(() => { latest.current = {project, saveStatus} }, [project, saveStatus])
+  React.useEffect(() => {
+    const flush = () => {
+      if (!latest.current || latest.current.saveStatus === "saved") return
+      try { localStorage.setItem("openclip_nle_autosave", JSON.stringify(latest.current.project)) } catch {}
+    }
+    window.addEventListener("pagehide", flush)
+    return () => { window.removeEventListener("pagehide", flush); flush() }
+  }, [])
+
   React.useEffect(() => {
     if (saveStatus !== "unsaved") return
     const timer = setTimeout(() => {

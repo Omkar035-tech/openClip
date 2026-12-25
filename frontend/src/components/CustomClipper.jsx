@@ -101,7 +101,7 @@ export function CustomClipper({
   const timelineRef = React.useRef(null)
   const pollRef = React.useRef(null)
   const [previewLayoutMode, setPreviewLayoutMode] = React.useState("output") // "output" | "source"
-  const [editorMode, setEditorMode] = React.useState("quick") // "quick" | "advanced"
+  const [editorMode, setEditorMode] = React.useState("advanced") // "quick" | "advanced"
   const [nleCaptions, setNleCaptions] = React.useState([])
   const [nleSfx, setNleSfx] = React.useState([])
   const [showEnergyTimeline, setShowEnergyTimeline] = React.useState(() => {
@@ -719,19 +719,19 @@ export function CustomClipper({
   const selDuration = Math.max(0, selEnd - selStart)
 
   return (
-    <div className="flex-1 overflow-y-auto p-6 space-y-6">
+    <div className="flex-1 overflow-y-auto p-4 space-y-3">
       {/* Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
             <Scissors className="w-5 h-5 text-[var(--color-accent)]" />
-            <h1 className="text-xl font-bold tracking-tight">Custom Clipper</h1>
+            <h1 className="text-xl font-bold tracking-tight">Custom Editor</h1>
             <Badge variant="outline" className="text-[10px]">
-              Manual Moment Selection
+              {editorMode === "advanced" ? "Multi-track" : "Manual selection"}
             </Badge>
           </div>
           <p className="text-xs text-[var(--color-muted)] mt-1">
-            Manually mark [Start, End] moments or edit existing clip boundaries. Uses the exact same rendering, captions, reframing, music &amp; promo pipeline.
+            {editorMode === "advanced" ? "Import media, arrange tracks and export your sequence." : "Mark moments and render individual clips with your studio presets."}
           </p>
         </div>
 
@@ -757,7 +757,7 @@ export function CustomClipper({
                   : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
               }`}
             >
-              Advanced Editor
+              Video Editor
             </button>
           </div>
           <Button variant="outline" size="sm" onClick={onOpenLocalVideos}>

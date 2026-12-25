@@ -25,6 +25,7 @@ export default function App() {
   )
 
   // Navigation tab
+  const [panel, setPanel] = React.useState("Source")
   const [activeTab, setActiveTab] = React.useState('shorts') // 'shorts', 'longform', 'dashboard', etc.
   const [searchQuery, setSearchQuery] = React.useState('')
 
@@ -360,7 +361,7 @@ export default function App() {
         setActiveTab={setActiveTab}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onOpenCaptionPlayground={() => setIsCaptionPlaygroundOpen(true)}
-        onOpenOstModal={() => alert("Background OST library ready.")}
+        onOpenOstModal={() => {setPanel("Audio"); setActiveTab("shorts")}}
         onOpenYouTubeModal={() => setIsYouTubeOpen(true)}
         onOpenProjectsModal={() => setIsNewProjectOpen(true)}
       />
@@ -517,7 +518,7 @@ export default function App() {
             promoConfig={promoConfig}
             setPromoConfig={setPromoConfig}
             onOpenPromoPlayground={() => setIsPromoPlaygroundOpen(true)}
-            onOpenOstModal={() => alert("Background OST selection ready.")}
+            panel={panel} setPanel={setPanel}
             onOpenYouTubeModal={() => setIsYouTubeOpen(true)}
             galleryProjects={galleryProjects}
             activeProjectIdx={activeProjectIdx}

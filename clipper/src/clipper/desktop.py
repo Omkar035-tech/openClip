@@ -1,61 +1,55 @@
-import sys
-import time
+"""Local Windows host for the same API and production UI used by the browser."""
+import os
+import socket
 import threading
-import urllib.request
-import webview
-import uvicorn
+import time
 from pathlib import Path
-from clipper.web import app
 
-PORT = 8080
-SERVER_URL = f"http://127.0.0.1:{PORT}"
+import uvicorn
+import webview
+from fastapi.responses import Response
 
-def is_server_alive():
-    try:
-        with urllib.request.urlopen(f"{SERVER_URL}/api/long-form/projects", timeout=1) as response:
-            return response.status == 200
-    except Exception:
-        return False
+from clipper.server import app
 
-def start_uvicorn_server():
-    """Runs FastAPI backend inside a background daemon thread."""
-    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
 
 def launch_desktop_app():
-    """
-    Native Windows Desktop Application for openClip Studio.
-    Uses Microsoft Edge Chromium WebView2 engine (same engine as Tauri).
-    Provides native window chrome, hardware-accelerated canvas, zero browser limits,
-    and automatic backend lifecycle management.
-    """
-    if not is_server_alive():
-        print(f"[Desktop] Launching openClip backend on {SERVER_URL}...")
-        server_thread = threading.Thread(target=start_uvicorn_server, daemon=True)
-        server_thread.start()
+    with socket.socket() as listener:
+        try:
+            listener.bind(("127.0.0.1", 18763))
+        except OSError:
+            listener.bind(("127.0.0.1", 0))
+        host = "127.0.0.1:" + str(listener.getsockname()[1])
+        origin = "http://" + host
 
-        # Wait for backend readiness
-        for _ in range(30):
-            if is_server_alive():
-                break
-            time.sleep(0.3)
-    else:
-        print(f"[Desktop] Connected to existing openClip backend on {SERVER_URL}")
+        @app.middleware("http")
+        async def local_only(request, call_next):
+            headers = request.headers
+            if (headers.get("host") != host or headers.get("origin", origin) != origin
+                    or headers.get("sec-fetch-site") in {"cross-site", "same-site"}):
+                return Response(status_code=403)
+            return await call_next(request)
 
-    # Create native Windows WebView2 window (Tauri-equivalent architecture)
-    window = webview.create_window(
-        title="openClip Studio - AI Video Editor (Desktop)",
-        url=SERVER_URL,
-        width=1400,
-        height=900,
-        min_size=(1024, 700),
-        resizable=True,
-        fullscreen=False,
-        confirm_close=False,
-        background_color="#0b0f19"
-    )
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", log_config=None))
+        worker = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        worker.start()
+        try:
+            for _ in range(300):
+                if server.started:
+                    break
+                if not worker.is_alive():
+                    raise RuntimeError("The local editing service stopped during startup.")
+                time.sleep(.1)
+            if not server.started:
+                raise TimeoutError("The local editing service did not start.")
+            webview.create_window("openClip Studio", origin, width=1400, height=900,
+                                  min_size=(1024, 700), background_color="#0b0f19",
+                                  confirm_close=True)
+            profile = Path(os.environ["LOCALAPPDATA"]) / "openClipStudio" / "profile"
+            webview.start(gui="edgechromium", private_mode=False, storage_path=str(profile))
+        finally:
+            server.should_exit = True
+            worker.join(timeout=5)
 
-    # Start native Windows event loop using Edge Chromium WebView2
-    webview.start(gui="edgechromium", debug=False)
 
 if __name__ == "__main__":
     launch_desktop_app()

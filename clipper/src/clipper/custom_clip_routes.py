@@ -344,21 +344,45 @@ async def delete_nle_project_route(project_id: str):
 
 
 @router.post("/nle/upload-media")
-async def upload_nle_media(file: UploadFile = File(...)):
-    """Import a video, audio, or image asset into `uploads/nle_media/`."""
+def upload_nle_media(file: UploadFile = File(...)):
+    """Spool on a worker thread and publish only complete, uniquely named assets."""
+    from uuid import uuid4
+    from shutil import copyfileobj
+
     media_dir = BASE_DIR / "uploads" / "nle_media"
     media_dir.mkdir(parents=True, exist_ok=True)
     safe_name = Path(file.filename or "asset.bin").name
-    dest = media_dir / f"{int(time.time())}_{safe_name}"
-    with open(dest, "wb") as f:
-        while chunk := await file.read(1024 * 1024):
-            f.write(chunk)
+    uid = uuid4().hex
+    suffix = Path(safe_name).suffix.lower()
+    if not suffix[1:].isalnum() or len(suffix) > 12:
+        raise HTTPException(400, "Invalid media extension")
+    dest = media_dir / (uid + suffix)
+    partial = dest.with_suffix(".part")
+    duration = None
+    try:
+        with partial.open("xb") as output:
+            copyfileobj(file.file, output, length=1024 * 1024)
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "json", str(partial)], capture_output=True, timeout=45,
+        )
+        if probe.returncode:
+            raise HTTPException(422, "Cannot read media")
+        value = json.loads(probe.stdout).get("format", {}).get("duration")
+        if value and value != "N/A":
+            duration = float(value)
+        partial.replace(dest)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(408, "Media analysis timed out")
+    finally:
+        partial.unlink(missing_ok=True)
     ext = dest.suffix.lower()
     kind = "audio" if ext in (".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac") else (
         "image" if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif") else "video"
     )
     return {
-        "id": f"asset_{int(time.time() * 1000)}",
+        "id": f"asset_{uid}",
+        "duration": duration,
         "name": safe_name,
         "type": kind,
         "path": str(dest),

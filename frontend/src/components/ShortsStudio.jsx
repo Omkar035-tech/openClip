@@ -109,7 +109,7 @@ export function ShortsStudio({
   promoConfig = DEFAULT_PROMO_CONFIG,
   setPromoConfig,
   onOpenPromoPlayground,
-  onOpenOstModal,
+  panel, setPanel,
   onOpenYouTubeModal,
   galleryProjects,
   activeProjectIdx,
@@ -605,13 +605,21 @@ export function ShortsStudio({
       onMouseUp={handleCropMouseUp}
     >
       {/* Top 3-Column Studio Grid */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 overflow-y-auto custom-scrollbar min-h-0">
+      <div id="studio-grid" className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 overflow-y-auto custom-scrollbar min-h-0">
         
         {/* ========================================================
             LEFT COLUMN (3 cols): Source Video, Clip Config, Captions
             ======================================================== */}
-        <div className="lg:col-span-3 space-y-3.5 flex flex-col justify-start">
+        <div className="lg:col-span-4 min-w-0 space-y-3.5 flex flex-col justify-start">
           
+          <div className="sticky top-0 z-20 grid grid-cols-3 gap-1 rounded-lg border border-[var(--color-line)] bg-[var(--color-card)] p-1">
+            {["Source","Clips","Captions","Audio","Effects","Promos"].map(name => (
+              <button key={name} type="button" aria-pressed={panel === name}
+                onClick={() => {setPanel(name); document.getElementById("studio-grid").scrollTop = 0}}
+                className="rounded-md py-2 text-xs font-medium text-[var(--color-muted)] hover:bg-[var(--color-surface)] aria-pressed:bg-[var(--color-surface)] aria-pressed:text-[var(--color-accent)]">{name}</button>
+            ))}
+          </div>
+          <div hidden={panel !== "Source"}>
           {/* 1. Source Video Card */}
           <div className="p-4 rounded-2xl bg-[var(--color-card)] border border-[var(--color-line)] space-y-3 shadow-sm">
             <div className="flex items-center justify-between">
@@ -695,6 +703,8 @@ export function ShortsStudio({
             )}
           </div>
 
+          </div>
+          <div hidden={panel !== "Clips"}>
           {/* 2. Clip Configuration Card */}
           <div className="p-4 rounded-2xl bg-[var(--color-card)] border border-[var(--color-line)] space-y-3 shadow-sm">
             <div className="flex items-center justify-between">
@@ -1092,6 +1102,8 @@ export function ShortsStudio({
             </div>
           </div>
 
+          </div>
+          <div hidden={panel !== "Captions"}>
           {/* 3. Captions Style Card */}
           <div className="p-4 rounded-2xl bg-[var(--color-card)] border border-[var(--color-line)] space-y-3 shadow-sm">
             <div className="flex items-center justify-between">
@@ -1370,13 +1382,15 @@ export function ShortsStudio({
             </div>
           </div>
 
+          </div>
+          <div hidden={panel !== "Audio"}>
           {/* Background Music & FX */}
           <div className="p-3.5 rounded-2xl bg-[var(--color-card)] border border-[var(--color-line)] space-y-2 shadow-sm text-xs">
             <div className="flex justify-between items-center">
               <span className="text-xs font-semibold text-[var(--color-text)]">Background Music & FX</span>
               <span
                 className="text-[10px] text-[var(--color-muted)] hover:text-[var(--color-accent)] cursor-pointer"
-                onClick={onOpenOstModal}
+                onClick={() => setOstOpen(true)}
               >
                 + Add Music
               </span>
@@ -1530,6 +1544,8 @@ export function ShortsStudio({
             </div>
           </div>
 
+          </div>
+          <div hidden={panel !== "Effects"}>
           {/* 4b. Dedicated AI Keyframe Effects & SFX Section */}
           <EffectsStudioSection
             effectsConfig={effectsConfig}
@@ -1538,6 +1554,8 @@ export function ShortsStudio({
             manualCamBox={manualCamBox}
           />
 
+          </div>
+          <div hidden={panel !== "Promos"}>
           {/* 5. Social Promos Overlay */}
           <div className="p-3 rounded-2xl bg-[var(--color-card)] border border-[var(--color-line)] shadow-sm space-y-2.5">
             <div className="flex items-center justify-between">
@@ -1726,12 +1744,13 @@ export function ShortsStudio({
             )}
           </div>
 
+          </div>
         </div>
 
         {/* ========================================================
             CENTER PREVIEW MONITOR (6 cols) - Visual Hero Centerpiece
             ======================================================== */}
-        <div className="lg:col-span-6 flex flex-col justify-start space-y-3 min-h-[460px]">
+        <div className="lg:col-span-5 min-w-0 flex flex-col justify-start space-y-3 min-h-[460px]">
           
           {/* Monitor Header */}
           <div className="flex items-center justify-between px-1">

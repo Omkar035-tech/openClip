@@ -75,6 +75,14 @@ export function EditorPreviewCanvas({
 
   // Sync hidden video elements to active clip source time
   React.useEffect(() => {
+    for (const [id, video] of Object.entries(videoElsRef.current)) {
+      if (id !== activeVideoClip?.assetId) {
+        video.pause()
+        video.removeAttribute("src")
+        video.load()
+        delete videoElsRef.current[id]
+      }
+    }
     if (!activeVideoClip) return
     const asset = assetsById[activeVideoClip.assetId]
     if (!asset?.src) return
@@ -85,7 +93,7 @@ export function EditorPreviewCanvas({
       vid.src = asset.src
       vid.crossOrigin = "anonymous"
       vid.playsInline = true
-      vid.preload = "auto"
+      vid.preload = "metadata"
       videoElsRef.current[asset.id] = vid
     }
     const relT = Math.max(0, currentTime - activeVideoClip.timelineStart)
@@ -93,7 +101,7 @@ export function EditorPreviewCanvas({
     vid.volume = Math.max(0, Math.min(1, activeVideoClip.volume ?? 1))
     vid.playbackRate = playbackRate * (activeVideoClip.speed || 1)
 
-    if (Math.abs((vid.currentTime || 0) - targetSrcTime) > 0.18) {
+    if (Math.abs((vid.currentTime || 0) - targetSrcTime) > (isPlaying ? 0.18 : 0.001)) {
       try {
         vid.currentTime = targetSrcTime
       } catch {
@@ -227,7 +235,24 @@ export function EditorPreviewCanvas({
 
   React.useEffect(() => {
     drawFrame()
-  }, [drawFrame])
+    const video = videoElsRef.current[activeVideoClip?.assetId]
+    if (!video) return
+    video.addEventListener("loadeddata", drawFrame)
+    video.addEventListener("seeked", drawFrame)
+    return () => {
+      video.removeEventListener("loadeddata", drawFrame)
+      video.removeEventListener("seeked", drawFrame)
+    }
+  }, [drawFrame, activeVideoClip])
+
+  React.useEffect(() => {
+    const videos = videoElsRef.current
+    return () => Object.values(videos).forEach(video => {
+      video.pause()
+      video.removeAttribute("src")
+      video.load()
+    })
+  }, [])
 
   React.useEffect(() => {
     if (!isPlaying) return

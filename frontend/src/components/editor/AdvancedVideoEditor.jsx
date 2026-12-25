@@ -186,6 +186,13 @@ export function AdvancedVideoEditor({
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [store, currentTime, project.frameRate, totalDuration])
 
+  const [draft, setDraft] = React.useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("openclip_nle_autosave"))
+      return Array.isArray(saved?.tracks) ? saved : null
+    } catch { return null }
+  })
+  const [focus, setFocus] = React.useState("all")
   const primaryVideoAsset = (project.assets || []).find((a) => a.type === "video")
 
   return (
@@ -206,10 +213,21 @@ export function AdvancedVideoEditor({
         onOpenExport={() => setExportOpen(true)}
       />
 
-      {/* 3-Column Studio Workspace */}
+      <div className="flex items-center gap-2 text-xs">
+        {draft && store.saveStatus === "saved" && draft.id !== project.id &&
+          <button className="text-[var(--color-accent)] max-w-48 truncate" onClick={() => {
+            setIsPlaying(false); setCurrentTime(0); store.loadProjectData(draft); setDraft(null)
+          }}>Resume {draft.name}</button>}
+        <span className="text-[var(--color-muted)]">Workspace</span>
+        {Object.entries({all:"Full studio", media:"Media & preview", inspect:"Preview & inspector", cut:"Preview & timeline"}).map(([key,label]) => (
+          <button key={key} aria-pressed={focus===key} onClick={() => setFocus(key)}
+            className="rounded-md px-3 py-1.5 hover:bg-[var(--color-surface)] aria-pressed:bg-[var(--color-card)] aria-pressed:text-[var(--color-accent)]">{label}</button>
+        ))}
+      </div>
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch">
-        <div className="lg:col-span-3">
+        <div className={["inspect","cut"].includes(focus) ? "hidden" : "lg:col-span-3"}>
           <EditorAssetPanel
+            tracks={project.tracks}
             assets={project.assets}
             playheadSec={Number(currentTime.toFixed(2))}
             onAddAsset={store.addAsset}
@@ -222,7 +240,7 @@ export function AdvancedVideoEditor({
           />
         </div>
 
-        <div className="lg:col-span-6">
+        <div className={focus==="all" ? "lg:col-span-6" : focus==="cut" ? "lg:col-span-12" : "lg:col-span-9"}>
           <EditorPreviewCanvas
             project={project}
             totalDuration={totalDuration}
@@ -239,7 +257,7 @@ export function AdvancedVideoEditor({
           />
         </div>
 
-        <div className="lg:col-span-3">
+        <div className={["media","cut"].includes(focus) ? "hidden" : "lg:col-span-3"}>
           <EditorInspector
             project={project}
             selectedClipIds={store.selectedClipIds}
